@@ -23,7 +23,7 @@ Python package for API access and management for TP-Link and Mercusys Routers. S
 from tplinkrouterc6u import (
     TplinkRouterProvider,
     TplinkRouterV1_11,
-    TplinkRouterSG, # For routers like Archer BE3600, Archer BE230
+    TplinkRouterSG, # For routers like Archer BE3600, BE230, BE600 (SG crypto)
     TplinkRouterAX72,
     TplinkRouter,
     TplinkC1200Router,
@@ -42,16 +42,22 @@ from tplinkrouterc6u import (
     TPLinkRClient, # For routers like TL-R470GP-AC
     TPLinkXDRClient,
     TPLinkDecoClient,
+    TplinkDecoSGRouter,  # Mercusys Halo / Deco with SG encryption (e.g. H60XR)
+    TplinkHaloH50GRouter,  # Mercusys Halo with ?code=7 login (e.g. H50G)
     TplinkDecoE4RRouter,
     TPLinkEAP115Client,
     TPLinkCPE210Client,
     TPLinkSG108EClient,
     TplinkC80Router,
+    TplinkMR515Router,  # Archer MR515 (C80 protocol + LTE)
     TplinkWDRRouter,
     TPLinkC50Client,
     TPLinkWR841NClient,
     TplinkRE330Router,
+    TplinkRE365Router,
     TplinkRE813XERouter,
+    TplinkRE235BERouter,
+    TplinkPGW2440Router,
     TplinkC3200Router,
     Connection
 )
@@ -65,9 +71,20 @@ logger = Logger('test')
 # router = TplinkRouter('http://192.168.0.1', 'password')
 # You may also pass username if it is different and a logger to log errors as
 # router = TplinkRouter('http://192.168.0.1', 'password', 'admin2', logger=logger)
-# C5400X / RE813XE / RE700X / similar: use web encrypted password (see Web Encrypted Password below)
-# router = TplinkC5400XRouter('http://192.168.0.1', 'WebEncryptedPassword', logger=logger)
+# C5400X: plain local password works with get_client() / TplinkC1200Router (PKCS#1 fallback)
+# and with TplinkC5400XRouter directly (encrypts with PKCS#1). Web-encrypted value still accepted.
+# router = TplinkC5400XRouter('http://192.168.0.1', 'password', logger=logger)
+# RE813XE / RE700X / similar: use web encrypted password
 # router = TplinkRE813XERouter('http://192.168.0.1', 'WebEncryptedPassword', logger=logger)
+# RE365: local web password (plaintext); reboot / set_wifi / get_ipv4_status are NotImplementedError
+# router = TplinkRE365Router('http://192.168.0.1', 'password', logger=logger)
+# RE235BE: local web password (plaintext); same API as RE813XE over the classic LuCI encryption
+# router = TplinkRE235BERouter('http://192.168.0.1', 'password', logger=logger)
+# PGW2440 (powerline Wi-Fi extender): local web password (plaintext); set_wifi is NotImplementedError.
+# router = TplinkPGW2440Router('http://192.168.0.1', 'password', logger=logger)
+# Halo H50G: local web password (plaintext); set_wifi is NotImplementedError (Wi-Fi only via Mercusys app).
+# reboot uses the Deco mac_list payload (same as the web UI; not verified on H50G hardware yet).
+# router = TplinkHaloH50GRouter('http://192.168.0.1', 'password', logger=logger)
 
 try:
     # Or: with router:  # authorize on enter, logout on exit
@@ -92,6 +109,15 @@ try:
         for node in router.get_mesh_nodes():
             print(f"{node.name:24} {node.model:16} {node.macaddr} {node.ipaddr:16s} "
                   f"{node.role:16} clients={node.client_num}")
+    except NotImplementedError:
+        pass
+
+    # EasyMesh clients per AP (C6U/SG). Merge onto status.devices by MAC for ap_name / signal
+    try:
+        for ap in router.get_mesh_clients():
+            print(f"{ap.name:24} {ap.macaddr} clients={len(ap.clients)}")
+            for client in ap.clients:
+                print(f"  {client.macaddr} {client.hostname} signal={client.signal}")
     except NotImplementedError:
         pass
 
@@ -121,8 +147,10 @@ The TP-Link Web Interface only supports up to 1 user logged in at a time (for se
 So before action you need to authorize and after logout. You can also use `with router:` (calls `authorize()` / `logout()` automatically).
 
 ### <a id="encrypted_pass">Web Encrypted Password</a>
+For Archer C5400X (and firmwares that reject zero-padded RSA login), the **plain local password** works with `TplinkRouterProvider.get_client()`, `TplinkC1200Router`, and `TplinkC5400XRouter` — PKCS#1 v1.5 like the web UI. You do not need the browser-copied value for those paths. Use the local username (`admin` / `user`); a TP-Link ID email is not accepted by `get_client()`.
+
 If you got exception - `use web encrypted password instead. Check the documentation!`
-or you have TP-link C5400X, RE813XE, RE700X or similar device you need to get web encrypted password by these actions:
+or prefer to paste the browser value for `TplinkC5400XRouter` / `TplinkRE813XERouter` (RE813XE, RE700X, …), get it by these actions:
 1. Go to the login page of your router. (default: 192.168.0.1).
 2. Type in the password you use to login into the password field.
 3. Click somewhere else on the page so that the password field is not selected anymore.
@@ -130,23 +158,76 @@ or you have TP-link C5400X, RE813XE, RE700X or similar device you need to get we
 5. Type `document.getElementById("login-password").value;`
 6. Copy the returned value as password and use it.
 
+
+## Safe, passive-first router discovery (opt-in)
+
+The legacy `TplinkRouterProvider.get_client(...)` auto-selection is retained
+for backward compatibility. It can try several authentication mechanisms and
+is **not** appropriate for routers with strict login-lockout behavior, and the
+client it returns is not authorized yet — call `authorize()` before use.
+
+For a cautious first attempt, use `TplinkRouterProvider.discover(host)` to
+fingerprint known LuCI variants without credentials or login attempts:
+
+```python
+from tplinkrouterc6u import TplinkRouterProvider
+result = TplinkRouterProvider.discover('http://192.168.0.1')
+print(result.client_name, result.confidence, result.evidence)
+# Optionally authenticate just the one detected backend:
+router = TplinkRouterProvider.get_client_safe(
+    'http://192.168.0.1', 'local-password')
+```
+
+The opt-in `get_client_safe` method selects a single SG, V1_11 or classic LuCI
+backend (when fingerprinting is unambiguous) and attempts authentication at
+most once, returning an already-logged-in session. It does not call
+`supports()` or fall back to other logins if authentication fails. Unknown or
+ambiguous firmware raises `DetectionError`; select a known client explicitly
+rather than guessing. Key sizes are only a medium-confidence fingerprint, not
+proof of a signing scheme, and supported model coverage remains limited
+(families such as PGW2440 / RE235BE / RE813XE / MR / EX are not selected by
+`get_client_safe` — use `get_client()` or construct the client class directly).
+
+SG and AX72 both expose a 512-bit auth key, and some SG firmwares omit
+SG/CE_RED certification (e.g. Archer BE600 US). Discovery therefore leaves a
+512-bit auth key unresolved; use `get_client()`, or construct
+`TplinkRouterSG` / `TplinkRouterAX72` directly. Over HTTPS, an SG firmware that
+answers the encrypted login with `no such callback` and reports `SG CLS L1 STAGE2`
+or `EU CE RED` (Archer AX72 v1.0 firmware 1.4.5) is retried once with a plain form
+body; later polls on that client stay on that transport. HTTP stays encrypted.
+Classic LuCI historically
+retries login once after a malformed or 403 response; `get_client_safe`
+disables that second try so a wrong password never burns two attempts — on a
+few firmwares a correct password that gets a transient first 403 may therefore
+need a manual retry.
+
 ## Functions
 Not every method is available on every client. Methods below `get_ipv6_status` that are model-specific (reservations, VPN client, SMS/LTE, …) raise `AttributeError` / `NotImplementedError` or are simply missing on unsupported routers.
 
 | Function | Args | Description | Return |
 |---|---|---|---|
 | get_firmware |   | Gets firmware info about the router | [Firmware](#firmware) |
-| get_status |   | Gets status about the router info including wifi statuses and connected devices info | [Status](#status) |
+| get_status |   | Gets status about the router info including wifi statuses and connected devices info. On C6U/SG/AX72/V1_11 this does **not** fill EasyMesh `Device.ap_name` / mesh signal — use `get_mesh_clients()` | [Status](#status) |
 | get_ipv4_status |   | Gets WAN and LAN IPv4 status info, gateway, DNS, netmask | [IPv4Status](#IPv4Status) |
 | get_ipv6_status |   | Gets WAN IPv6 status info, gateway, DNS, site prefix (c6u/SG, MR/EX/VR, C80-style; others raise `NotImplementedError`) | [IPv6Status](#IPv6Status) |
-| get_mesh_nodes |   | Gets mesh nodes reported by the main router (EasyMesh on C6U/SG; Deco mesh units including the master). Returns an empty list on routers without mesh; clients that do not implement it raise `NotImplementedError` | [[MeshNode]](#MeshNode) |
+| get_mesh_nodes |   | Gets mesh nodes reported by the main router (EasyMesh or OneMesh on C6U/SG/AX72/V1_11; OneMesh cgi OIDs on MR/VR act clients; Deco mesh units including the master). Returns an empty list on routers without mesh; clients that do not implement it (e.g. EX) raise `NotImplementedError` | [[MeshNode]](#MeshNode) |
+| get_mesh_clients |   | Gets mesh clients grouped by access point (EasyMesh or OneMesh on C6U/SG/AX72/V1_11; OneMesh cgi OIDs on MR/VR act clients). Merge by MAC onto `get_status()` devices for `ap_name` / satellite signal. Returns an empty list without mesh; clients that do not implement it (e.g. EX) raise `NotImplementedError` | [[MeshApClients]](#MeshApClients) |
 | get_ipv4_reservations |   | Gets IPv4 reserved addresses (static) | [[IPv4Reservation]](#IPv4Reservation) |
-| add_ipv4_reservation | macaddr: str, ipaddr: str, comment: str = '', enable: bool = True | Adds an IPv4 DHCP address reservation (Archer / LuCI clients) |   |
-| delete_ipv4_reservation | macaddr: str | Deletes an IPv4 DHCP address reservation (Archer / LuCI clients) |   |
+| get_ipv4_reservations_info |   | Gets IPv4 reserved addresses plus the table capacity (`max_rules`) reported by the router (Archer / LuCI clients) | [IPv4ReservationsInfo](#IPv4ReservationsInfo) |
+| add_ipv4_reservation | macaddr: str, ipaddr: str, comment: str = '', enable: bool = True, verify: bool = True | Adds an IPv4 DHCP address reservation (Archer / LuCI clients). With `verify` it refuses a duplicate MAC/IP or a full table and checks the row was stored, raising `ClientException` otherwise (some firmware answers success without saving) |   |
+| update_ipv4_reservation | old_macaddr: str, macaddr: str = None, ipaddr: str = None, comment: str = None, enable: bool = None, verify: bool = True | Edits a reservation in place with the router's own `update` operation (Archer / LuCI clients); unset fields keep their value. With `verify` it checks the change was stored | [IPv4Reservation](#IPv4Reservation) |
+| delete_ipv4_reservation | macaddr: str, verify: bool = True | Deletes an IPv4 DHCP address reservation (Archer / LuCI clients). With `verify` it checks the row is gone |   |
 | get_ipv4_port_forwards |   | Gets IPv4 port forwarding (virtual server) rules (Archer / LuCI clients) | [[IPv4PortForward]](#IPv4PortForward) |
 | add_ipv4_port_forward | name: str, external_port: str \| int, internal_port: str \| int, ipaddr: str, protocol: str = 'TCP', enable: bool = True | Adds an IPv4 port forwarding rule; `external_port` accepts a single port or a `start-end` range, `protocol` is TCP/UDP/ALL (Archer / LuCI clients) |   |
 | update_ipv4_port_forward | name: str, new_name: str = None, external_port: str \| int = None, internal_port: str \| int = None, ipaddr: str = None, protocol: str = None, enable: bool = None | Updates an IPv4 port forwarding rule identified by its name (Archer / LuCI clients) |   |
 | delete_ipv4_port_forward | name: str | Deletes an IPv4 port forwarding rule by name (Archer / LuCI clients) |   |
+| get_access_control |   | Access Control enable flag and mode (`blacklist` / `whitelist`) (Archer C80 / C24, C6U / SG family) | [[AccessControlStatus]](#access_control_status) |
+| set_access_control | enable: bool = None, mode: str = None | Turn Access Control on/off and/or set `blacklist` / `whitelist` mode; omit a field to leave it unchanged (Archer C80 / C24, C6U / SG family) |   |
+| get_blocked_devices |   | Devices on the Access Control blacklist (Archer C80 / C24, C6U / SG family); the list is kept even while Access Control is off or in whitelist mode | [[BlockedDevice]](#blocked_device) |
+| block_device | mac: str, name: str = '' | Add a device to the Access Control blacklist only; does not enable Access Control or change mode — use `set_access_control` for that (Archer C80 / C24, C6U / SG family). Already listed MACs are left as they are. On C6U / SG the list is reloaded afterwards and `ClientException` is raised if the router did not store the entry or the list is full |   |
+| unblock_device | mac: str | Remove a device from the Access Control blacklist; enable/mode stay as they are (Archer C80 / C24, C6U / SG family). On C6U / SG a MAC that is not listed is left alone, and `ClientException` is raised if the router kept the entry |   |
+| get_device_isolation |   | Security → Device Isolation enable flag and isolated MAC list (`iot_security`; C6U / SG / AX72 / V1_11). Not guest or AP isolation. Verified on Archer AX55 v2.0 | [[DeviceIsolationStatus]](#device_isolation_status) |
+| set_device_isolation | enable: bool | Turn Security → Device Isolation on/off (C6U / SG / AX72 / V1_11). Uses `true`/`false` (not LuCI `on`/`off`); re-reads afterwards and raises `ClientException` if the value was not stored |   |
 | get_ipv4_dhcp_leases |   | Gets IPv4 addresses assigned via DHCP | [[IPv4DHCPLease]](#IPv4DHCPLease) |
 | set_ipv4_dhcps | enable: bool | Turn the LAN IPv4 DHCP server on or off |   |
 | set_wifi | wifi: [Connection](#connection), enable: bool | Turn on/off host, guest, or IoT wifi bands |   |
@@ -185,6 +266,7 @@ Not every method is available on every client. Methods below `get_ipv6_status` t
 | get_blocked_threats |   | How many threats HomeCare blocked, by kind, and the newest one's time, kind and category; never the client, owner, site or attacker (Archer C5400X) | [BlockedThreats](#blocked_threats) |
 | get_ip_mac_binding |   | Whether IP & MAC Binding is on and how many ARP entries and bindings there are (Archer C5400X) | [IpMacBinding](#ip_mac_binding) |
 | reboot |   | reboot router |
+| reboot_mesh_node | mac: str | Reboots one EasyMesh satellite through the main router (C6U/SG/AX72/V1_11), same form as the web mesh page. Callers may gate on `MeshNode.support_reboot` when the firmware sends it; use `reboot()` for the main router. Absent on other clients (`AttributeError`); C5400X/C1200 raise `NotImplementedError` |   |
 | pppoe_connect |   | Connect PPPoE WAN (XDR/R series only; WAN must be configured for PPPoE) |   |
 | pppoe_disconnect |   | Disconnect PPPoE WAN (XDR/R series only; WAN must be configured for PPPoE) |   |
 | set_ewan_connect | enable: bool | Ethernet WAN up/renew (`True`) or down/release (`False`): MR/VR and C6U/LuCI (DHCP WAN only) use DHCP RENEW/RELEASE; C80 uses `wan -linkUp` / `wan -linkDown` |   |
@@ -204,9 +286,10 @@ Not every method is available on every client. Methods below `get_ipv6_status` t
 | get_lte_status | | Get lte info for LTE routers | [LTEStatus](#lte_status)  |
 | get_lte_serving_cells | | Get serving cells info for EX series routers | [[ServingCell]](#serving_cell) |
 | get_dsl_status | | Get DSL line status: sync rates, SNR margin, attenuation (MR/VR; also inherited by EX/VR1200v, EX DSL path untested on hardware; empty `DSLStatus` when there is no active DSL line) | [DSLStatus](#dsl_status) |
+| get_repeater_status | | Get the wireless backhaul of a range extender in repeater mode: upstream RSSI, PHY rates, BSSID/SSID, internet and mesh state (RE813XE family; forms the firmware does not have are skipped) | [RepeaterStatus](#repeater_status) |
 | get_wifi | wifi: Connection | Get wifi info | [WifiStatus](#WifiStatus) |
 | backup_config | | Download router settings backup as bytes (VR1200v only; call `authorize()` first) | bytes |
-| get_port_status | | Per-port link, speed, flow control, LAG and packet counters (TL-SG108E; call `authorize()` first) → [PortStatus](#port_status). Archer C5400X: link, speed and duplex of the Internet port (port 0) and LAN 1-8 → [RouterPortStatus](#router_port_status) | [PortStatus](#port_status) / [RouterPortStatus](#router_port_status) |
+| get_port_status | | Per-port link, speed, flow control, LAG and packet counters (TL-SG108E; call `authorize()` first) → [PortStatus](#port_status). Archer C5400X / C1200 and C6U / SG / V1_11 family (e.g. Archer BE230): link, speed and duplex of the Internet port (port 0) and LAN ports → [RouterPortStatus](#router_port_status) | [PortStatus](#port_status) / [RouterPortStatus](#router_port_status) |
 
 ## Dataclass
 ### <a id="firmware">Firmware</a>
@@ -256,6 +339,7 @@ Not every method is available on every client. Methods below `get_ipv6_status` t
 | mem_usage | Memory usage in percentage between 0 and 1 | float, None |
 | cpu_usage | CPU usage in percentage between 0 and 1 | float, None |
 | conn_type | Connection type | str, None |
+| internet_status | Internet / WAN link state (`connected`, `poor_connected`, `disconnected`, `connecting`, …); C6U/LuCI from Network Map `admin/status?form=internet`; C80/C24/MR515 from WAN `internetDnsDetect` (`connected`/`disconnected`); MR/VR from enabled `WAN_IP_CONN.connectionStatus` (lowercased); EX from `DEV2_ADT_WAN.connStatusV4` (lowercased) | str, None |
 | clients_down_speed | What current `devices` receive, bytes/s (Archer C5400X, Traffic Monitor list; orphan/stale MAC rows are ignored). Includes traffic between local clients, so it is not exactly the internet speed | int, None |
 | clients_up_speed | What current `devices` send, bytes/s, counted the same way as clients_down_speed | int, None |
 | devices | List of all connected devices | list[[Device](#device)] |
@@ -271,15 +355,15 @@ Not every method is available on every client. Methods below `get_ipv6_status` t
 | hostname | client hostname | str |
 | packets_sent | total packets sent | int, None |
 | packets_received | total packets received | int, None |
-| down_speed | download speed (Archer C5400X: bytes/s, from the Traffic Monitor list) | int, None |
-| up_speed | upload speed (Archer C5400X: bytes/s, from the Traffic Monitor list) | int, None |
+| down_speed | download / receive speed (Archer C5400X: bytes/s from Traffic Monitor; RE813XE family: currently the same PHY Mbps as `rx_rate`, for compatibility) | int, None |
+| up_speed | upload / transmit speed (Archer C5400X: bytes/s from Traffic Monitor; RE813XE family: currently the same PHY Mbps as `tx_rate`, for compatibility) | int, None |
 | tx_rate | transmit rate (Mbps) | int, None |
 | rx_rate | receive rate (Mbps) | int, None |
 | online_time | client online time (seconds) | float, None |
 | traffic_usage | total traffic usage (bytes) | int, None |
 | signal | Signal strength | int, None |
 | active | Is active device | bool |
-| ap_name | ap_name | str |
+| ap_name | Access-point / mesh node name. On C6U/SG/AX72/V1_11 EasyMesh this is **not** set by `get_status()` — merge from `get_mesh_clients()` by MAC. Some other families (e.g. R series) fill it from their own status API | str, None |
 | ssid | ssid | str |
 | frequency | frequency | str |
 
@@ -309,7 +393,7 @@ families. `internet_status`, hardware/firmware versions and `wired_ports` are De
 | is_main_router | True when role is `main_router` (EasyMesh) or `master` (Deco) | bool |
 | name | node name | str, None |
 | model | node model, like - Archer AX55 / X50 | str, None |
-| role | EasyMesh: `main_router` / `satellite_router`; Deco: `master` / `slave` | str, None |
+| role | EasyMesh / C6U+MR OneMesh: `main_router` (satellites may be `satellite_router` or `extender`); Deco: `master` / `slave` | str, None |
 | status | node status, like - connected (on Deco, mirrors `group_status`) | str, None |
 | device_type | node type, like - WirelessRouter, RangeExtender | str, None |
 | vendor | node vendor | str, None |
@@ -318,7 +402,7 @@ families. `internet_status`, hardware/firmware versions and `wired_ports` are De
 | mesh_type | mesh flavour, like - easymesh | str, None |
 | client_num | amount of clients connected to this node | int, None |
 | signal_level | EasyMesh uplink quality as a firmware-dependent bar level (not dBm) | int, None |
-| support_reboot | Can this node be rebooted from the main router (EasyMesh) | bool, None |
+| support_reboot | EasyMesh: firmware flag the web UI uses for a per-node reboot button; gate `reboot_mesh_node` on this when present (absent/`None` on older AX firmware) | bool, None |
 | hardware_version | Deco hardware version | str, None |
 | firmware_version | Deco firmware version string | str, None |
 | internet_status | Deco internet reachability, like - online | str, None |
@@ -327,6 +411,42 @@ families. `internet_status`, hardware/firmware versions and `wired_ports` are De
 | rx_rate_2g / rx_rate_5g | Deco backhaul RX rate | int, None |
 | tx_rate_2g / tx_rate_5g | Deco backhaul TX rate | int, None |
 | wired_ports | Deco wired port count | int, None |
+
+### <a id="MeshApClients">MeshApClients</a>
+One mesh access point with the clients it reports (EasyMesh `mesh_sclient_detail`
+or OneMesh `mesh_topology` on C6U / SG / AX72 / V1_11, or MR/VR cgi `ONEMESH_TOPO`,
+via `get_mesh_clients()`).
+Use this to attribute `get_status()` devices to an AP (`ap_name` / satellite signal)
+by matching MAC.
+
+| Field | Description | Type |
+|---|---|---|
+| name | AP name | str, None |
+| macaddr | AP mac address | str, None |
+| macaddress | AP mac address | macaddress.EUI48, None |
+| macaddr_24g / macaddr_5g / macaddr_6g | AP radio mac addresses when the firmware reports them | str, None |
+| macaddress_24g / macaddress_5g / macaddress_6g | AP radio mac addresses | macaddress.EUI48, None |
+| link_speed_24g / link_speed_5g / link_speed_6g | Backhaul / radio link speed when reported | int, None |
+| signal_level_24g / signal_level_5g / signal_level_6g | Per-band signal bar level when reported | int, None |
+| signal_strength_24g / signal_strength_5g / signal_strength_6g | Per-band signal strength when reported | int, None |
+| clients | clients associated with this AP | [[MeshClient]](#MeshClient) |
+
+### <a id="MeshClient">MeshClient</a>
+A client under one mesh AP (`mesh_nclient_list` entry).
+
+| Field | Description | Type |
+|---|---|---|
+| macaddr | client mac address | str, None |
+| macaddress | client mac address | macaddress.EUI48, None |
+| ipaddr | client ip address | str, None |
+| ipaddress | client ip address | ipaddress.IPv4Address, None |
+| hostname | client name | str, None |
+| connection_type | connection type, like - `2.4G` (OneMesh main-node clients may use `wire_type`) | str, None |
+| guest | guest flag from the firmware, like - `NON_GUEST` | str, None |
+| device_type | device type from the firmware when present | str, None |
+| signal | signal strength | int, None |
+| rx_rate / tx_rate | PHY rates (Mbps) when present | int, None |
+| is_wired | whether the client is wired | bool, None |
 
 ### <a id="IPv4Reservation">IPv4Reservation</a>
 | Field | Description | Type |
@@ -338,6 +458,15 @@ families. `internet_status`, hardware/firmware versions and `wired_ports` are De
 | hostname | client hostname | str |
 | enabled | enabled | bool |
 
+### <a id="IPv4ReservationsInfo">IPv4ReservationsInfo</a>
+| Field | Description | Type |
+| --- |---|---|
+| reservations | reservations in router order | [[IPv4Reservation]](#IPv4Reservation) |
+| max_rules | table capacity reported by the router (`others.max_rules`), None if not reported | int, None |
+| used | number of reservations | int |
+| free | free slots, None if `max_rules` is unknown | int, None |
+| is_full | whether the table is full (`False` when `max_rules` is unknown — not proof that slots remain) | bool |
+
 ### <a id="IPv4DHCPLease">IPv4DHCPLease</a>
 | Field | Description | Type |
 | --- |---|---|
@@ -347,6 +476,34 @@ families. `internet_status`, hardware/firmware versions and `wired_ports` are De
 | ipaddress | client ip address | ipaddress |
 | hostname | client hostname | str |
 | lease_time | ip address lease time | str |
+
+### <a id="access_control_status">AccessControlStatus</a>
+| Field | Description | Type |
+| --- |---|---|
+| enable | Access Control is on | bool |
+| mode | `blacklist` or `whitelist` | str |
+
+### <a id="blocked_device">BlockedDevice</a>
+| Field | Description | Type |
+| --- |---|---|
+| macaddr | device mac address | str |
+| macaddress | device mac address | macaddress |
+| hostname | name stored with the blacklist entry | str |
+
+### <a id="device_isolation_status">DeviceIsolationStatus</a>
+| Field | Description | Type |
+| --- |---|---|
+| enable | Device Isolation is on | bool, None |
+| devices | devices on the isolation list | [[IsolatedDevice]](#isolated_device) |
+
+### <a id="isolated_device">IsolatedDevice</a>
+| Field | Description | Type |
+| --- |---|---|
+| macaddr | device mac address | str |
+| macaddress | device mac address | macaddress |
+| hostname | name shown for the isolated device | str |
+| online | whether the device is currently online | bool, None |
+| device_type | firmware device type string (e.g. `camera`) | str, None |
 
 ### <a id="IPv4PortForward">IPv4PortForward</a>
 | Field | Description | Type |
@@ -400,7 +557,7 @@ families. `internet_status`, hardware/firmware versions and `wired_ports` are De
 
 Not all fields are filled by every client:
 - **c6u / SG / C5400X / C1200**: `wan_ipv6_enabled`, `wan_ipv6_conntype`, `wan_ipv6_addr`, `wan_ipv6_gateway`, `wan_ipv6_pridns`, `wan_ipv6_snddns`, `wan_ipv6_conn_status`, `ipv6_site_prefix`
-- **MR / EX / VR / MR200 / C50 / WR841 / C3200**: `wan_ipv6_enabled`, `wan_ipv6_conn_status`, `wan_ipv6_addr_type`, `wan_ipv6_conntype`, `wan_ipv6_addr`, `wan_ipv6_gateway`, `wan_ipv6_pridns`, `wan_ipv6_snddns`, `ipv6_site_prefix`, `ipv6_site_prefix_length`
+- **MR / EX / VR / MR200 / C50 / WR841 / C3200**: `wan_ipv6_enabled`, `wan_ipv6_conn_status`, `wan_ipv6_addr_type`, `wan_ipv6_conntype`, `wan_ipv6_addr`, `wan_ipv6_gateway`, `wan_ipv6_pridns`, `wan_ipv6_snddns`, `ipv6_site_prefix`, `ipv6_site_prefix_length` (EX `DEV2_ADT_WAN` exposes prefix length only; `ipv6_site_prefix` stays `None` on observed EX520v firmware)
 - **C80**: `wan_ipv6_enabled`, `wan_ipv6_conn_status`, `wan_ipv6_addr_type`, `wan_ipv6_addr`, `wan_ipv6_gateway`, `wan_ipv6_pridns`, `wan_ipv6_snddns`, `ipv6_site_prefix`, `ipv6_site_prefix_length`
 
 ### <a id="vpn_status">VPNStatus</a>
@@ -449,7 +606,7 @@ Not all fields are filled by every client:
 | Field | Description | Type |
 | --- |---|---|
 | enable | is enabled | int |
-| connect_status | connect status | int |
+| connect_status | connect status (`1` = connected on Deco/MR515; MR/EX pass the firmware value) | int |
 | network_type | network type | int |
 | network_type_info | Example: 4G LTE  | str |
 | sim_status | sim status | int |
@@ -457,6 +614,12 @@ Not all fields are filled by every client:
 | total_statistics | total statistics in bytes | int |
 | cur_rx_speed | current download speed in bytes per second  | int |
 | cur_tx_speed | current upload speed in bytes per second  | int |
+| data_limit | data limit in bytes (MR515; `None` on other clients) | int, None |
+| enable_data_limit | whether the data limit is enabled (MR515) | bool, None |
+| warning_percent | warning threshold percent for the data limit (MR515) | int, None |
+| enable_payment_day | whether billing-day reset is enabled (MR515) | bool, None |
+| payment_day | day of month for traffic reset, 1–31 (MR515) | int, None |
+| adjust_statistics | manual traffic adjustment in bytes (MR515) | int, None |
 | sms_unread_count | sms unread amount  | int |
 | sig_level | signal level  | int |
 | rsrp | RSRP  | int |
@@ -499,6 +662,22 @@ Not all fields are filled by every client:
 | rsrp | dBm | int |
 | rsrq | dBm | int |
 
+### <a id="repeater_status">RepeaterStatus</a>
+| Field | Description | Type |
+| --- |---|---|
+| connection_2g / connection_5g | backhaul connection state per band as reported by the extender. Example: connected | str, None |
+| connected_2g / connected_5g | is the backhaul on this band connected; `False` also when the state is unknown (`connection_*` is `None`) | bool |
+| internet_status | internet state as reported by the extender. Example: connected | str, None |
+| ipconn_status | IP connection state as reported by the extender. Example: connected | str, None |
+| ssid_2g / ssid_5g | SSID of the upstream access point | str, None |
+| bssid_2g / bssid_5g | MAC address of the upstream access point radio | str, None |
+| bssid_2g_macaddress / bssid_5g_macaddress | MAC address of the upstream access point radio | macaddress.EUI48, None |
+| rssi_2g / rssi_5g | signal of the upstream access point in dBm; `None` unless `connected_*` is `True` | int, None |
+| rx_rate_2g / rx_rate_5g | backhaul receive PHY rate in Mbps (not throughput); `None` unless `connected_*` is `True` | int, None |
+| tx_rate_2g / tx_rate_5g | backhaul transmit PHY rate in Mbps (not throughput); `None` unless `connected_*` is `True` | int, None |
+| mesh_enable | is mesh enabled on the extender | bool, None |
+| mesh_sync_status | mesh sync state, raw firmware value. Kept separate from `mesh_enable`: mesh can be enabled but not synced | str, None |
+
 ### <a id="WifiStatus">WifiStatus</a>
 | Field | Description | Type |
 | --- |---|---|
@@ -531,10 +710,10 @@ Not all fields are filled by every client:
 | rx_bad_packets | Received bad packets | int, None |
 
 ### <a id="router_port_status">RouterPortStatus</a>
-Link state of a router Internet/LAN port (Archer C5400X Network Map). Separate from switch [PortStatus](#port_status) (no admin enable, flow control, LAG or counters).
+Link state of a router Internet/LAN port (Archer C5400X / C1200 Network Map; C6U / SG / V1_11 family such as Archer BE230). Separate from switch [PortStatus](#port_status) (no admin enable, flow control, LAG or counters).
 | Field | Description | Type |
 | --- |---|---|
-| port | Port number (0 = Internet, then LAN 1–8) | int |
+| port | Port number (0 = Internet, then LAN 1–N) | int |
 | link_up | Link is up | bool, None |
 | negotiated_speed | Negotiated speed in Mbps | int, None |
 | negotiated_duplex | Negotiated duplex (`half` / `full`) | str, None |
@@ -792,7 +971,7 @@ Guest networks only fill `enable`, `ssid`, `hidden` and `encryption`. There is n
 - Archer AX11000 V1
 - Archer AX12 v1.0
 - Archer AX17 v1.0
-- Archer AX1800
+- Archer AX1800 v1.20
 - Archer AX20 (v1.0, v3.0)
 - Archer AX21 (v1.20, v3.0, v4.6)
 - Archer AX23 (v1.0, v1.2)
@@ -817,8 +996,10 @@ Guest networks only fill `enable`, `ssid`, `hidden` and `encryption`. There is n
 - Archer BE400 v1.0
 - Archer BE450 v1.0
 - Archer BE550 (v1.0, V2)
+- Archer BE600 v1.0
 - Archer BE800 v1.0
 - Archer BE805 (v1.0, v1.20)
+- Archer BE9300
 - Archer C1200 (v1.0, v2.0)
 - Archer C2300 (v1.0, v2.0)
 - Archer C24 (1.0, 2.0)
@@ -835,8 +1016,10 @@ Guest networks only fill `enable`, `ssid`, `hidden` and `encryption`. There is n
 - Archer GX90 v1.0
 - Archer MR200 (v2, v5, v5.3, v6.0)
 - Archer MR400 V.4.3
+- Archer MR515 1.0
 - Archer MR550 v1
-- Archer MR600 (v1, v2, v3)
+- Archer MR600 (v1, v2, v3, v5.0)
+- Archer NX500 v2.0
 - Archer NX200 (v1.0, v2.0)
 - Archer VR1200v (v1, v2)
 - Archer VR1600v v1
@@ -851,6 +1034,7 @@ Guest networks only fill `enable`, `ssid`, `hidden` and `encryption`. There is n
 - CPE210 v2.0
 - CPE220 v3.0
 - Deco BE25 1.0
+- Deco BE65
 - Deco E4R 4.0
 - Deco M4 2.0
 - Deco M4R 2.0
@@ -858,10 +1042,11 @@ Guest networks only fill `enable`, `ssid`, `hidden` and `encryption`. There is n
 - Deco M9 Plus 1.0
 - Deco M9 Pro
 - Deco P7
-- Deco X20
+- Deco X20 v1.0
 - Deco X50 v1.3
 - Deco X50-5G (1.20, 2.0)
 - Deco X55 1.0
+- Deco X58-4G
 - Deco X60 V3
 - Deco X90
 - Deco XE75 (v1.0, v2.0)
@@ -877,11 +1062,17 @@ Guest networks only fill `enable`, `ssid`, `hidden` and `encryption`. There is n
 - NE211-Outdoor v1.0
 - NX510v v1.0
 - NX600 v2.0
+- PGW2440 v1.0 (firmware 1.0.4; Wi-Fi clients / firmware / LAN IP and MAC / reboot via `TplinkPGW2440Router`, plaintext local password)
+- RE200 v3.0 (local password; reported working)
+- RE235BE v1.0 (firmware 1.0.16, access point mode, via `TplinkRE235BERouter`)
 - RE305 4.0
 - RE315 1.0
 - RE330 v1
+- RE365 v1.0 (firmware 1.0.4 Build 20200923 Rel. 36382; Wi-Fi clients / firmware / LAN MAC via `TplinkRE365Router`, plaintext local password)
 - RE505X v1.0
+- RE605X v2.0 (via `TplinkRE813XERouter` / RE LuCI family)
 - RE700X
+- RE705X v1.0
 - RE813XE v1.6
 - TD-W9960 (v1, V1.20)
 - TL-7DR6430 1.0
@@ -902,6 +1093,7 @@ Guest networks only fill `enable`, `ssid`, `hidden` and `encryption`. There is n
 - TL-WR844N v1.0
 - TL-WR3002X v1.0
 - TL-WDR3600 V1
+- TL-WDR7660 3.0.10
 - TL-XDR3010 V2
 - TL-XDR5410 1.0
 - TL-XDR6010
@@ -915,6 +1107,7 @@ Guest networks only fill `enable`, `ssid`, `hidden` and `encryption`. There is n
 - Halo H25BE 1.0
 - Halo H3000x 1.0
 - Halo H47BE 2.0
+- Halo H50G 1.0
 - Halo H60XR 1.0
 - Halo H80X 1.0
 - MB118-4G v1.0
@@ -939,7 +1132,8 @@ Guidelines [CONTRIBUTING.md](https://github.com/AlexandrErohin/TP-Link-Archer-C6
 The sanity check test.py illustrates a few tests and runs through a list of queries in queries.txt creating logs of the results of each query in the logs folder. This can be used to capture the dictionary output of all cgi-bin form submissions.
 
 ### Run tests
-- Run `python -m unittest discover ./test`
+- Run `pytest test` (or `python -m unittest discover ./test`)
+- Run flake8 on the package and tests
 
 ## Thanks To
  - [EncryptionWrapper for TP-Link Archer C6U](https://github.com/ericpignet/home-assistant-tplink_router/pull/42/files) by [@Singleton-95](https://github.com/Singleton-95)

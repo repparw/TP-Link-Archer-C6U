@@ -1,6 +1,129 @@
 # Changelog
 
- ## [5.38.0] - 2026-10-31
+## [5.46.0] - 2026-12-14
+
+### Added
+
+- **MR / VR:** `get_mesh_nodes()` / `get_mesh_clients()` via cgi OneMesh OIDs (`GET ONEMESH` probe, then `SET ONEMESH_RT` + `GL ONEMESH_TOPO`). Unsupported or empty probe answers latch `_onemesh` off before any `SET`. Classic act clients only; EX / JSON-act heirs keep `NotImplementedError`. Topology rows are normalized with `_to_list` and act newline unescaping. Head node role is `main_router` (same as C6U OneMesh). ([#297](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/pull/297)).
+- **EX:** `get_status()` fills `internet_status` (lowercased `connStatusV4`), `conn_type`, `wan_ipv6_enabled`, and `wan_ipv6_addr` from `DEV2_ADT_WAN`. `get_ipv6_status()` is implemented on the EX JSON act path (no longer inherits the MR `WAN_IP_CONN` list crash). IPv6 / `connType` use a separate probe latched by `_ipv6_support` so a missing IPv6 attr does not disable multi-WAN `serviceType` selection. Verified against EX520v field names ([#298](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/pull/298), [#295](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/issues/295)).
+- **C6U / SG / AX72 / V1_11:** `reboot_mesh_node(mac)` reboots one EasyMesh satellite via `admin/easymesh_network?form=available_mesh_device_manage` (same wire as the web UI). Lives on `TplinkBaseRouter` only (`AttributeError` elsewhere); C5400X/C1200 raise `NotImplementedError`. Verified on Archer BE600 + BE550 ([#299](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/pull/299), [HA #51](https://github.com/AlexandrErohin/home-assistant-tplink-router/issues/51)).
+
+### Fixed
+
+- **V1_11:** `authorize()` fetches the RSA public key on every login. These firmwares (Archer AXE75, AX55) generate a new key pair on boot, so a cached key made every later poll fail and counted toward the web UI lockout. Login errors now report a top-level `errorcode` plus `failureCount` / `attemptsAllowed` / `remainTime` when the firmware sends them ([#296](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/issues/296)).
+- **SG:** over HTTPS, a firmware that rejects the encrypted login with `no such callback` and reports `SG CLS L1 STAGE2` / `EU CE RED` (Archer AX72 v1.0 1.4.5) switches that client to a plain form body. HTTP, and certified devices whose encrypted login succeeds, stay on `sign`/`data` ([#267](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/issues/267)).
+
+## [5.45.0] - 2026-12-04
+
+### Added
+
+- **MR / VR:** `get_status()` sets `Status.internet_status` from the enabled `WAN_IP_CONN.connectionStatus` (lowercased: `connected`, `connecting`, `disconnected`, …); missing value stays `None`. Ethernet WAN `ewan_connected` compares that status case-insensitively and tolerates a missing field. ([#289](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/pull/289)).
+- **Halo H50G:** `TplinkHaloH50GRouter` for Mercusys Halo H50G (vxWorks-style `?code=7` login + Deco data API). Auto-detected before `TPLinkDecoClient`. Local `admin/wireless?form=wlan` is read-only, so `set_wifi()` raises `NotImplementedError`; reboot reuses the Deco `mac_list` payload (not verified on hardware). ([#290](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/pull/290)).
+- **C6U / SG / AX72 / V1_11:** `get_mesh_nodes()` / `get_mesh_clients()` fall back to OneMesh `admin/onemesh_network?form=mesh_topology` when EasyMesh is unavailable (e.g. Archer AX11000). EasyMesh empty lists do not probe OneMesh; each stack has its own latch. `MeshApClients` gains optional link/signal fields; `MeshClient.device_type` is populated when the firmware sends it. ([#292](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/pull/292), [HA #447](https://github.com/AlexandrErohin/home-assistant-tplink-router/issues/447)).
+
+## [5.44.0] - 2026-12-01
+
+### Added
+
+- **C6U / SG / AX72 / V1_11:** Security → Device Isolation via `admin/iot_security` — `get_device_isolation()` returns enable flag and isolated devices (`DeviceIsolationStatus` / `IsolatedDevice`); `set_device_isolation(enable)` toggles with `true`/`false` (not LuCI `on`/`off`, which AX55 silently stores as off) and re-reads to confirm. Form URLs omit `operation` so writes work on `TplinkRouterJson` heirs that keep a URL `operation` over the body. Verified on Archer AX55 v2.0 ([HA #463](https://github.com/AlexandrErohin/home-assistant-tplink-router/issues/463)).
+- **C6U / SG / AX72 / V1_11 / C5400X:** `get_status()` reads Network Map internet reachability from `admin/status?form=internet` into `Status.internet_status` (`connected`, `poor_connected`, …). Unsupported or empty answers latch `_internet_status` off so later polls skip the form. ([#287](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/pull/287)).
+- **C80 / C24 / MR515:** `get_status()` maps WAN `internetDnsDetect` (`1`/`0`) to `Status.internet_status` (`connected` / `disconnected`) on both with-wifi and without-wifi paths; missing value stays `None`. ([#288](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/pull/288)).
+
+### Changed
+
+- **C6U / SG / AX72 / V1_11 (breaking):** `get_status()` no longer queries EasyMesh or sets `Device.ap_name` / mesh-derived `Device.signal` on status clients. Use `get_mesh_clients()` and merge by MAC instead. The `_easymesh` latch is now only set by `get_mesh_nodes()` / `get_mesh_clients()`, so routers without EasyMesh are not probed on every status poll. ([#286](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/pull/286), [HA #468](https://github.com/AlexandrErohin/home-assistant-tplink-router/pull/468)).
+
+### Fixed
+
+- **C6U / SG / AX72 / V1_11:** `get_status()` skips BE-series MLO secondary radio rows from `admin/wireless?form=statistics` (locally administered MAC + `UNKNOWN` type while MLO is active), so they no longer inflate `wifi_clients_total` or spawn rotating-MAC trackers; MAC keys are normalized across access-device / game_accelerator / statistics sources; `_map_wire_type` uses `elif` for the `wired` branch. ([HA #416](https://github.com/AlexandrErohin/home-assistant-tplink-router/issues/416)).
+- **C5400X:** `TplinkC5400XRouter` accepts a plain local password (RSA PKCS#1 v1.5 via `login?form=login`, like the web UI); web-encrypted values (>= 200 chars) still pass through. `get_client()` after a PKCS#1 C1200 login turns on Traffic Monitor enrich when firmware model/hardware looks like C5400X. ([#252](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/issues/252)).
+- **Provider:** `get_client()` raises `AuthorizeError` when `username` contains `@` (TP-Link ID email), with a hint to use `admin`/`user` and the local password.
+- **C6U / C5400X / C1200:** `request()` reports plain LuCI answers with `errorcode` / `success: false` and no `data` block as `Response with error` (including the `errorcode`), instead of the misleading `Router didn't respond with JSON` ([#159](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/issues/159)).
+
+## [5.43.0] - 2026-11-26
+
+### Added
+
+- **MR515:** `TplinkMR515Router` for Archer MR515 (C80-style protocol + `get_lte_status()`). Detects via an unauthenticated echo of LTE traffic block 139; registered before `TplinkC80Router`. `LTEStatus` gains optional data-limit / billing fields (`data_limit`, `enable_data_limit`, `warning_percent`, `enable_payment_day`, `payment_day`, `adjust_statistics`). ([#283](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/pull/283), [HA #457]((https://github.com/AlexandrErohin/home-assistant-tplink-router/issues/457))).
+
+### Fixed
+
+- **MR (`TPLinkMRClient`):** accept the RSA login key as JSON (`{"ee":...,"nn":...,"seq":...,"ret":0}`) in addition to the inline `var ee="...";` JS vars, and parse `"ret":N` (plain or embedded, e.g. the `/cgi/logout` answer `[cgi]0\n{"ret":0}[error]0`) when `$.ret=N;` is absent. Archer MR600 v5 firmware 1.7.0 Build 260518 uses RSA (not ECC like `TPLinkMR600Client`) but answers in JSON, so no existing client could log in; auto-detection now picks `TPLinkMRClient` for it. ([#281](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/pull/281)). Follow-up: JSON key parse tolerates an act-style wrapper; wrong-password (`ret` 71233) without classic `currAuthTimes` JS vars raises a clear `ClientException` instead of `AssertionError`; README lists MR600 v5.0.
+- **C6U (`TplinkRouter`):** `TplinkEncryption.__init__` no longer clears `_headers_request` / `_headers_login` already set by `TplinkBaseRouter` / `TplinkRouterJson` through the MRO. Missing `Referer` / `Origin` / `Content-Type` caused HTTP 403 with an empty body (JSON decode error on `admin/firmware`) on Mercusys MR60X v2.0 and similar classic LuCI firmwares. ([HA #460](https://github.com/AlexandrErohin/home-assistant-tplink-router/issues/460), [HA #410](https://github.com/AlexandrErohin/home-assistant-tplink-router/issues/410)).
+- **RE813XE / RE700X / RE505X / RE705X:** `_request_optional()` latches forms answered with `no such callback` into `_unsupported_forms` (same as repeater status), so `get_status()` stops re-polling missing guest endpoints every cycle. Transient optional errors are still retried. ([HA #459](https://github.com/AlexandrErohin/home-assistant-tplink-router/issues/459)).
+- **Deco:** `get_status()` treats `admin/wireless?form=wlan` and `admin/network?form=performance` as soft-optional (`ClientError` / connection reset / timeout). A transient X50-5G Lua dispatcher fault on wlan no longer fails the whole poll — clients and LAN identity are still returned, band enables / CPU-mem stay unknown for that cycle, and a warning is logged. ([HA #458](https://github.com/AlexandrErohin/home-assistant-tplink-router/issues/458)).
+- **C6U / SG:** when merging `smart_network` / `game_accelerator` onto a client already present in the primary access-device lists, `onlineTime` / `online_time` of `0` sets `Device.active = False` (stale wired rows after disconnect via AP, e.g. Archer AX53). ([HA #449](https://github.com/AlexandrErohin/home-assistant-tplink-router/issues/449)).
+- **Deco (SG):** Mercusys Halo H60XR rejects `sign`/`data` login when `Content-Type` is `application/x-www-form-urlencoded`; use LuCI JSON headers (`application/json`, `Referer`) for login and encrypted requests, like the web UI. Fixes `error_code=1` with correct passwords after [#278](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/pull/278) / PyPI 5.42.0 ([#282](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/pull/282), [HA #437](https://github.com/AlexandrErohin/home-assistant-tplink-router/issues/437)).
+
+## [5.42.0] - 2026-11-24
+
+### Fixed
+
+- **C6U / AX72 / SG / V1_11:** `get_status()` parses `wan_ipv4_uptime` to `int | None` (empty / non-numeric become `None`), so a down WAN that answers `""` no longer breaks Home Assistant duration sensors. ([#279](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/pull/279)).
+- **C6U (TplinkRouter):** EasyMesh URLs match the other shortened `TplinkRouter` paths (`_url_easymesh_device_list` / `_url_easymesh_sclient_detail` without `operation=`; request data still carries it). When the stored URL already has `operation=read` (base / SG / V1_11), `mac=` is appended to the path as well. Tests: `TplinkRouter` / AX72 mocks expect paths without `&operation=read`; SG / V1_11 keep the embedded form. ([#277](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/pull/277), [HA #447](https://github.com/AlexandrErohin/home-assistant-tplink-router/issues/447)).
+- **Provider:** `get_client()` no longer returns `TplinkC1200Router` just because its `supports()` could read the RSA key. The check meant to skip it in the auto-detection loop never matched, so any router not claimed by an earlier client got an unverified C1200 client, and the login-checked C1200 fallback and the VR / XDR hint were never reached. ([#276](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/pull/276)).
+- **Deco:** `_retry_request()` now retries on any `requests.exceptions.Timeout` (connect *and* read), with exponential backoff, instead of only `ConnectTimeout`. `authorize()` refreshes RSA keys/session state on every attempt and, after exhausted retries, raises `ClientException` with a reboot hint (hung login while the web UI still works is a known Deco firmware stall). Default request timeout is 60s. After a `ClientError` (e.g. session evicted by another admin login), the next request re-authorizes once and retries. Same resilience applied to Deco E4R. ([HA #366](https://github.com/AlexandrErohin/home-assistant-tplink-router/issues/366)).
+
+### Added
+
+- **Deco (SG):** `TplinkDecoSGRouter` for Deco / Mercusys Halo units that keep the Deco JSON API (`login?form=keys` / `result` envelopes) but sign requests with MD5(session) + PKCS#1 v1.5 and RSA-encrypted passwords like Deco LuCI. The provider tries it before `TPLinkDecoClient` (classic Deco keeps the cheap keys-only `supports()`). ([#278](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/pull/278), [HA #437](https://github.com/AlexandrErohin/home-assistant-tplink-router/issues/437)).
+
+## [5.41.0] - 2026-11-18
+
+### Added
+
+- **C6U / SG / V1_11:** `get_port_status()` returns Internet/LAN link state as `RouterPortStatus` from `admin/status?form=router` (object rows with `name`/`status`/`speed`/`duplex`, as on Archer BE230 v1.2; flat `wan_*` / `lanN_*` keys also accepted). Port 0 is WAN; `unconnected` drops placeholder speeds. ([#274](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/issues/274)).
+- **C80 / C24:** Access Control via `advanced bm` — `get_access_control()` / `set_access_control(enable=None, mode=None)` for the switch and blacklist/whitelist mode; `get_blocked_devices()`, `block_device(mac, name='')` and `unblock_device(mac)` manage only the blacklist and do not change enable/mode. ([#271](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/pull/271), [#273](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/pull/273)).
+- **C6U / SG:** the same Access Control API as C80 / C24 (`get_access_control()`, `set_access_control(enable=None, mode=None)`, `get_blocked_devices()`, `block_device(mac, name='')`, `unblock_device(mac)`) through `admin/access_control` (`form=enable`, `form=mode`, `form=black_list`). Blocking and unblocking change only the blacklist, never enable or mode, and reload the list to check the router stored the change. Tested on Archer C6 v6.0 (firmware 1.1.0 Build 20251110) ([#275](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/pull/275)).
+- Added support for TP-Link XGB834v v1.1. ([#257](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/issues/257)).
+- **C6U / SG (EasyMesh):** `get_mesh_clients()` returns per-AP client lists (`MeshApClients` / `MeshClient`) from `mesh_sclient_detail`, so pollers can enrich clients outside `get_status()`. ([#270](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/pull/270)).
+- **PGW2440:** `TplinkPGW2440Router` for the TP-Link PGW2440 v1.0 powerline Wi-Fi extender (firmware 1.0.4): Wi-Fi clients, 2.4 / 5 GHz state, firmware, LAN IP / netmask / MAC and `reboot`. The LuCI-style forms are served from the web root (no `/cgi-bin/luci/;stok=`), the session needs no `stok` or cookie, and the classic `sign` / `data` encryption signs with raw RSA (no padding, 64-character blocks, `EncryptionWrapperNoPadding`) and hashes the password alone. `supports()` reads only the unauthenticated `login?form=keys` and `admin/firmware?form=get_firmware_info`, so the provider tries it first without opening a session. `set_wifi` raises `NotImplementedError`.
+- **RE235BE:** `TplinkRE235BERouter` for TP-Link RE235BE v1.0 in access point mode. Same status / Wi-Fi / repeater methods as `TplinkRE813XERouter`, over the classic LuCI RSA + AES transport of `TplinkRouter` with the plaintext password. The firmware rejects requests without a `Referer` header (`400 Bad Request`, including `login?form=keys`), and `admin/status?form=all` fails, so no existing client matched it. LAN MAC / IP come from `admin/network?form=status_ipv4` when `lan_ipv4` lacks them. Tried after `TplinkRouter` by the provider.
+- **RE365:** `TplinkRE365Router` for TP-Link RE365 v1 (cookie/nonce MD5 login, Wi-Fi client presence, firmware, LAN MAC). `reboot` / `set_wifi` / `get_ipv4_status` raise `NotImplementedError`. ([#266](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/pull/266)).
+
+### Fixed
+
+- **EX:** on EasyMesh controller firmwares such as VX231v 231.0.25, `get_status()` falls back to `DEV2_WIFI_APDEV_ASSOCDEV` / `DEV2_WIFI_APDEV_ETHASSOCDEV` when `DEV2_HOST_ENTRY` is empty, and takes LAN MAC/IP from `DEV2_WIFI_APDEV` when `DEV2_ADT_LAN` has no data; `get_ipv4_status()` / `get_ipv4_dhcp_leases()` use the same fallbacks. Association probes latch off via `_easymesh_assoc_support` after an error or success-without-data so firmwares like EX920 do not re-hit missing OIDs on every empty host-table poll ([#265](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/pull/265), [#264](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/issues/264)).
+
+## [5.40.0] - 2026-11-11
+
+### Added
+
+- **Provider:** opt-in passive-first discovery — `TplinkRouterProvider.discover()` fingerprints SG / AX72 / V1_11 / classic LuCI without credentials; `get_client_safe()` authorizes that one backend at most once and returns a logged-in session. Legacy `get_client()` unchanged ([#256](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/pull/256)).
+- **C6U / V1_11 / SG (LuCI clients):** `get_ipv4_reservations_info()` returns the reservations together with the table capacity (`max_rules`, read from the `others` block of the load response) as `IPv4ReservationsInfo` (`used` / `free` / `is_full`). `request()` keeps the `others` block of the last valid response for this ([#261](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/pull/261)).
+- **C6U / V1_11 / SG (LuCI clients):** `update_ipv4_reservation(old_macaddr, macaddr=None, ipaddr=None, comment=None, enable=None)` edits a reservation in place with the router's own `update` operation (`key` / `new` / `old` rows, as the web UI sends), so no free slot is needed and the row keeps its position ([#261](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/pull/261)).
+- Added TP-LINK RE705X v1.0 to supported router list
+- Added TP-LINK TL-WDR7660 3.0.10 to supported router list
+
+### Changed
+
+- **C6U / V1_11 / SG:** `add_ipv4_reservation()` / `delete_ipv4_reservation()` take `verify=True`: the table is checked before an insert (full table, duplicate MAC or IP) and reloaded after insert/update/remove; `ClientException` is raised when the router answered success but did not store the change. Archer AX1800 v1.20 (fw 1.3.6) answers `success: true` to an insert into a full table (64 rules) without saving it. Pass `verify=False` for the previous single-request behavior ([#261](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/pull/261)).
+- **C6U / V1_11 / SG:** `add_ipv4_reservation()` / `update_ipv4_reservation()` send the name as both `comment` and `hostname`; Archer AX1800 v1.20 stores an empty name when only `comment` is sent (its web UI uses `hostname`) ([#261](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/pull/261)).
+
+### Fixed
+
+- **SG:** `TplinkRouterSG.supports()` no longer requires `SG CLS L1 STAGE2` / `EU CE RED` in `device_config` — those labels are still used for passive discovery, but US firmwares such as Archer BE600 use the SG scheme without them, so `get_client()` previously skipped SG and burned failed logins on other clients ([#262](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/issues/262)).
+- **SG:** login failure reads top-level `errorcode` (and reports `failureCount` / `attemptsAllowed` when present), so lockouts like `exceeded max attempts` are no longer shown as `unknown` ([#262](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/issues/262)).
+- **Discovery:** a 512-bit auth key without an SG/CE_RED certification is left unresolved (ambiguous SG vs AX72) instead of selecting `TplinkRouterAX72`, so `get_client_safe` does not mis-login cert-less SG routers ([#262](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/issues/262)).
+
+## [5.39.0] - 2026-11-10
+
+### Added
+
+- **RE813XE / RE700X / RE605X / RE505X:** `get_repeater_status()` returns wireless backhaul state as `RepeaterStatus` (upstream RSSI/PHY rates, BSSID/SSID, internet/IP connection, mesh enable/sync). Forms the firmware answers with `no such callback` are skipped on later calls; other errors are not latched ([#258](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/pull/258)).
+- **RE813XE / RE700X / RE605X / RE505X:** `get_status()` fills `Device.rx_rate` / `tx_rate` from client `rxrate` / `txrate` (PHY Mbps, same idea as C6U). `down_speed` / `up_speed` still carry the same values for Home Assistant compatibility ([#259](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/pull/259)).
+
+### Fixed
+
+- **C1200 / C5400X:** `TplinkC1200Router.authorize()` retries local login with PKCS#1 v1.5 padding when zero padding gets `login failed`, so Archer C5400X (and similar firmwares) accept the plain local password via `TplinkRouterProvider` / `TplinkC1200Router` without copying the web-encrypted value ([#251](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/pull/251), [#252](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/issues/252)).
+- **C6U / SG:** do not add `smart_network` / `game_accelerator`-only clients whose `onlineTime` is `0` (history rows after disconnect, e.g. Archer AX23). Primary-list clients are unchanged. A brand-new smart-only client that briefly reports `0` may appear on the next poll ([#260](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/pull/260), related [#106](https://github.com/AlexandrErohin/TP-Link-Archer-C6U/issues/106)).
+
+### Changed
+
+- **Docs:** README notes that C5400X plain password works through the provider / `TplinkC1200Router`; web-encrypted password remains required for direct `TplinkC5400XRouter` / RE813XE-style clients.
+- **Docs:** `Device.down_speed` / `up_speed` note that on the RE813XE family they currently duplicate PHY Mbps (`rx_rate` / `tx_rate`), unlike C5400X Traffic Monitor bytes/s.
+
+## [5.38.0] - 2026-10-31
 
 ### Added
 

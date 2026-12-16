@@ -537,6 +537,7 @@ class TestTPLinkClient(TestCase):
         self.assertTrue(status.wifi_2g_enable)
         self.assertTrue(status.wifi_5g_enable)
         self.assertTrue(status.ewan_connected)
+        self.assertEqual(status.internet_status, 'connected')
         self.assertEqual(status.wan_ipv4_uptime, 308149)
         self.assertEqual(status.mem_usage, None)
         self.assertEqual(status.cpu_usage, None)
@@ -664,6 +665,7 @@ class TestTPLinkClient(TestCase):
         self.assertEqual(status.conn_type, 'Router/AP')
         self.assertTrue(status.wifi_2g_enable)
         self.assertIsNone(status.ewan_connected)
+        self.assertIsNone(status.internet_status)
         self.assertEqual(status.clients_total, 3)
         self.assertEqual(status.wifi_clients_total, 3)
         self.assertEqual(status.wired_total, 0)
@@ -870,6 +872,18 @@ class TestTPLinkClient(TestCase):
 
         self.assertFalse(status.ewan_connected)
 
+    def test_get_status_internet_disconnected(self) -> None:
+        # WAN internetDnsDetect 0 → internet_status 'disconnected' (DNS reachability, not ewan link)
+        status_dns_down = STATUS_RESPONSE_TEXT.replace('internetDnsDetect 1', 'internetDnsDetect 0', 1)
+        client = TplinkC80RouterTest('', '')
+        client.authorize()
+        client.set_encrypted_response(status_dns_down)
+
+        status = client.get_status()
+
+        self.assertEqual(status.internet_status, 'disconnected')
+        self.assertTrue(status.ewan_connected)
+
     def test_set_ewan_connect_link_up_and_down(self) -> None:
         # Capture from #227: wan -linkUp / wan -linkDown → response 00000
         sent = []
@@ -894,6 +908,100 @@ class TestTPLinkClient(TestCase):
         down_plain = client._decrypt_data(sent[1].split('data=', 1)[1])
         self.assertEqual(up_plain, 'wan -linkUp')
         self.assertEqual(down_plain, 'wan -linkDown')
+
+
+ACCESS_CONTROL_RESPONSE = ('00000\r\nid 58|1,0,0\r\nctrlEnable {enable}\r\nisWhiteList {white}\r\n'
+                           'id 73|1,0,0\r\ndevName 0 My%20Phone\r\nreserved 0 \r\nmac 0 AA-BB-CC-DD-EE-01\r\n'
+                           'devType 0 0\r\ndevName 1 \r\nreserved 1 \r\nmac 1 00-00-00-00-00-00\r\ndevType 1 0')
+
+
+class TestTplinkC80AccessControl(TestCase):
+
+    def _client(self, read_response: str, instr_response: str = '00000'):
+        sent = []
+
+        class CaptureClient(TplinkC80RouterTest):
+            def request(self, code: int, asyn: int, use_token: bool = False, data: str = None):
+                if code == 0 and asyn == 0 and use_token:
+                    sent.append(self._decrypt_data(data.split('data=', 1)[1]))
+                    return ResponseMock(self._encrypt_body(instr_response).split('data=')[1]
+                                        if instr_response != '00000' else '00000')
+                return super().request(code, asyn, use_token, data)
+
+        client = CaptureClient('', '')
+        client.authorize()
+        client.set_encrypted_response(read_response)
+        return client, sent
+
+    def test_get_access_control(self) -> None:
+        client, _ = self._client(ACCESS_CONTROL_RESPONSE.format(enable=1, white=1))
+        status = client.get_access_control()
+        self.assertTrue(status.enable)
+        self.assertEqual(status.mode, 'whitelist')
+
+    def test_set_access_control_enable_and_mode(self) -> None:
+        client, sent = self._client('')
+        client.set_access_control(enable=True, mode='blacklist')
+        self.assertEqual(sent, [
+            'advanced bm -enable',
+            'advanced bm -list black',
+        ])
+
+    def test_set_access_control_disable_after_mode(self) -> None:
+        client, sent = self._client('')
+        client.set_access_control(enable=False, mode='whitelist')
+        self.assertEqual(sent, [
+            'advanced bm -list white',
+            'advanced bm -disable',
+        ])
+
+    def test_set_access_control_invalid_mode_raises(self) -> None:
+        client, sent = self._client('')
+        with self.assertRaises(ClientException):
+            client.set_access_control(mode='graylist')
+        self.assertEqual(sent, [])
+
+    def test_get_blocked_devices(self) -> None:
+        client, _ = self._client(ACCESS_CONTROL_RESPONSE.format(enable=1, white=0))
+        devices = client.get_blocked_devices()
+        self.assertEqual(len(devices), 1)
+        self.assertEqual(devices[0].macaddr, 'AA-BB-CC-DD-EE-01')
+        self.assertEqual(devices[0].hostname, 'My Phone')
+
+    def test_block_device_does_not_change_enable_or_mode(self) -> None:
+        # Whitelist + AC off: block_device must only add the MAC, never enable/mode.
+        client, sent = self._client(ACCESS_CONTROL_RESPONSE.format(enable=0, white=1))
+        client.block_device('aa:bb:cc:dd:ee:02', 'Kid Tablet')
+        self.assertEqual(sent, [
+            'advanced bm -add list:black name:Kid%20Tablet mac:AA-BB-CC-DD-EE-02',
+        ])
+
+    def test_block_device_already_blocked_sends_nothing(self) -> None:
+        # Even with AC off / whitelist, an already-listed MAC must not touch enable/mode.
+        client, sent = self._client(ACCESS_CONTROL_RESPONSE.format(enable=0, white=1))
+        client.block_device('aa-bb-cc-dd-ee-01')
+        self.assertEqual(sent, [])
+
+    def test_block_device_without_name_uses_mac(self) -> None:
+        client, sent = self._client(ACCESS_CONTROL_RESPONSE.format(enable=1, white=0))
+        client.block_device('AABBCCDDEE03')
+        self.assertEqual(sent, ['advanced bm -add list:black name:AA-BB-CC-DD-EE-03 mac:AA-BB-CC-DD-EE-03'])
+
+    def test_unblock_device(self) -> None:
+        client, sent = self._client('')
+        client.unblock_device('aa:bb:cc:dd:ee:01')
+        self.assertEqual(sent, ['advanced bm rule -del list:black mac:AA-BB-CC-DD-EE-01'])
+
+    def test_invalid_mac_raises(self) -> None:
+        client, sent = self._client('')
+        with self.assertRaises(ClientException):
+            client.unblock_device('not-a-mac')
+        self.assertEqual(sent, [])
+
+    def test_router_error_raises(self) -> None:
+        client, _ = self._client('', instr_response='00003')
+        with self.assertRaises(ClientException):
+            client.unblock_device('aa:bb:cc:dd:ee:01')
 
 
 class TestTplinkC80RouterSslContext(TestCase):

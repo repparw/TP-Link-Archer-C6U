@@ -11,6 +11,7 @@ class TplinkC1200Router(TplinkC5400XRouter):
     password = ''
     _pwdNN = ''
     _pwdEE = ''
+    _pkcs1 = False
     _encryption = EncryptionWrapper()
 
     def __init__(self, host: str, password: str, username: str = 'admin', logger: Logger = None,
@@ -47,6 +48,19 @@ class TplinkC1200Router(TplinkC5400XRouter):
             self._logged = False
             self._request_pwd()
             response = self._try_login()
+
+        if not self._pkcs1 and self._is_login_failed(response):
+            # Some firmwares (e.g. Archer C5400X) only accept PKCS#1 v1.5 padding, like their web UI does
+            self._pkcs1 = True
+            self._request_pwd()
+            try:
+                response = self._try_login()
+            except ClientException:
+                # Password too long for PKCS#1 (or encrypt failed): keep the zero-padding failure
+                self._pkcs1 = False
+            else:
+                if self._is_login_failed(response):
+                    self._pkcs1 = False
 
         data = response.text
         try:
@@ -93,7 +107,15 @@ class TplinkC1200Router(TplinkC5400XRouter):
     def _try_login(self) -> Response:
         url = '{}/cgi-bin/luci/;stok=/login?form=login'.format(self.host)
 
-        crypted_pwd = self._encryption.encrypt_password_C1200(self.password, self._pwdNN, self._pwdEE)
+        if self._pkcs1:
+            try:
+                crypted_pwd = self._encryption.rsa_encrypt(self.password, self._pwdNN, self._pwdEE)
+            except ValueError as e:
+                raise ClientException(
+                    'TplinkRouter - C1200 - Password too long for PKCS#1 RSA encryption'
+                ) from e
+        else:
+            crypted_pwd = self._encryption.encrypt_password_C1200(self.password, self._pwdNN, self._pwdEE)
 
         body = self._get_login_data(crypted_pwd)
 
@@ -104,6 +126,13 @@ class TplinkC1200Router(TplinkC5400XRouter):
             timeout=self.timeout,
             verify=self._verify_ssl,
         )
+
+    @staticmethod
+    def _is_login_failed(response: Response) -> bool:
+        try:
+            return response.json().get('errorcode') == 'login failed'
+        except Exception:
+            return False
 
     @staticmethod
     def _get_login_data(crypted_pwd: str) -> str:

@@ -4,7 +4,7 @@ from datetime import timedelta, datetime
 from typing import List
 from logging import Logger
 from tplinkrouterc6u.common.package_enum import Connection, VPN
-from tplinkrouterc6u.common.helper import get_ip, get_mac, get_value
+from tplinkrouterc6u.common.helper import get_ip, get_ipv6, get_mac, get_value
 from tplinkrouterc6u.common.dataclass import (
     Firmware,
     Status,
@@ -12,10 +12,14 @@ from tplinkrouterc6u.common.dataclass import (
     IPv4Reservation,
     IPv4DHCPLease,
     IPv4Status,
+    IPv6Status,
     LTEStatus,
     SMS,
     ServingCell,
-    VPNStatus)
+    VPNStatus,
+    MeshNode,
+    MeshApClients,
+)
 from tplinkrouterc6u.common.exception import ClientException, ClientError
 from tplinkrouterc6u.common.encryption import EncryptionWrapperMRGCMOAEP
 from tplinkrouterc6u.client.mr import TPLinkMRClientBase, TPLinkMRClientBaseGCM
@@ -52,6 +56,13 @@ class TPLinkEXClient(TPLinkMRClientBase):
         Connection.IOT_6G: '3,0,0,0,0,0',
     }
 
+    # EasyMesh radio index (2nd stack field of DEV2_WIFI_APDEV_ASSOCDEV) -> band; matches WIFI_SET stacks
+    EASYMESH_RADIO_TYPES = {
+        '1': Connection.HOST_2G,
+        '2': Connection.HOST_5G,
+        '3': Connection.HOST_6G,
+    }
+
     class ActItem:
         GET = 'go'
         GO = 'go'
@@ -74,6 +85,18 @@ class TPLinkEXClient(TPLinkMRClientBase):
 
     # Optional multi-WAN / uptime fields; probed separately so firmwares that reject unknown attrs stay safe
     _WAN_DETAIL_ATTRS = ['serviceType', 'connStatusV4', 'X_TP_Uptime']
+    # IPv6 / connType live on a separate DEV2_ADT_WAN probe so a missing IPv6 attr
+    # does not latch off multi-WAN selection (serviceType / connStatusV4 / uptime).
+    _IPV6_WAN_DETAIL_ATTRS = [
+        'connType',
+        'connStatusV6',
+        'connIPv6Enabled',
+        'connIPv6Address',
+        'connIPv6Gateway',
+        'connIPv6AddressType',
+        'connIPv6DnsServer',
+        'connIPv6PrefixLength',
+    ]
 
     def __init__(self, host: str, password: str, username: str = 'user', logger: Logger = None,
                  verify_ssl: bool = True, timeout: int = 30) -> None:
@@ -82,6 +105,18 @@ class TPLinkEXClient(TPLinkMRClientBase):
         self._url_rsa_key = 'cgi/getGDPRParm'
         # Like MR _ipv6_support: ask for serviceType / connStatusV4 / X_TP_Uptime once; latch off on failure
         self._wan_detail_support = True
+        # Inherited _ipv6_support from TPLinkMRClientBase: EX uses it for the IPv6 WAN probe
+        # TIM XGB834v (and similar): DEV2 objects only answer after the matching web UI
+        # page was GETed. Retry via that page when an act returns no data; latch off only
+        # when the page request succeeded and data is still missing (firmware lacks the
+        # object). Transient errors keep the flags so the next poll can recover. See #257.
+        self._ui_page_retry_status = True
+        self._ui_page_retry_map = True
+        self._ui_page_retry_dhcp = True
+        self._ui_page_retry_leases = True
+        self._ui_page_access_quirk = False
+        # EasyMesh association tables (VX231v); latch off when the OIDs are missing (e.g. EX920)
+        self._easymesh_assoc_support = True
 
     def supports(self) -> bool:
         try:
@@ -104,6 +139,15 @@ class TPLinkEXClient(TPLinkMRClientBase):
 
         if response == '':
             self._token = None
+
+    def get_mesh_nodes(self) -> list[MeshNode]:
+        # MR/VR OneMesh uses classic numeric act OIDs; EX JSON acts are incompatible.
+        raise NotImplementedError(
+            '{} does not support get_mesh_nodes'.format(type(self).__name__))
+
+    def get_mesh_clients(self) -> list[MeshApClients]:
+        raise NotImplementedError(
+            '{} does not support get_mesh_clients'.format(type(self).__name__))
 
     def get_firmware(self) -> Firmware:
         acts = [
@@ -160,6 +204,121 @@ class TPLinkEXClient(TPLinkMRClientBase):
             self._wan_detail_support = False
         return None
 
+    def _probe_wan_ipv6_detail(self, attrs: list[str] | None = None):
+        """Probe IPv6 / connType WAN attrs without sharing ``_wan_detail_support``.
+
+        Includes ``serviceType`` / ``connStatusV4`` so ``_select_wan`` still prefers
+        the Internet row. Failure latches inherited ``_ipv6_support`` only.
+        """
+        if not self._ipv6_support:
+            return None
+        try:
+            request_attrs = [
+                'enable',
+                'MACAddr',
+                'serviceType',
+                'connStatusV4',
+            ]
+            for attr in list(attrs or []) + self._IPV6_WAN_DETAIL_ATTRS:
+                if attr not in request_attrs:
+                    request_attrs.append(attr)
+            _, values = self.req_act([
+                self.ActItem(self.ActItem.GL, 'DEV2_ADT_WAN', attrs=request_attrs),
+            ])
+            if values and values[0] is not None:
+                return values[0]
+            self._ipv6_support = False
+        except Exception:
+            self._ipv6_support = False
+        return None
+
+    @staticmethod
+    def _optional_bool_int(value) -> bool | None:
+        if value is None or (isinstance(value, str) and not str(value).strip()):
+            return None
+        try:
+            return bool(int(value))
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _act_data_missing(value) -> bool:
+        """True when an act replied with success but no usable data block (page ACL / unsupported)."""
+        return value is None
+
+    def _request_ui_page(self, page: str) -> None:
+        """GET a web UI HTML page to switch DEV2 page-access context (#257)."""
+        url = '{}/{}'.format(self.host.rstrip('/'), page.lstrip('/'))
+        status_code, _ = self._request(url, method='GET')
+        # 5xx after _request's own retries is transient — raise so callers keep
+        # retry flags (same path as a timeout). 4xx (e.g. 404) means the page
+        # is absent; callers latch off when data is still missing.
+        if status_code >= 500:
+            raise ClientException(
+                'TplinkRouter - EX - UI page {} returned HTTP {}'.format(page, status_code))
+
+    def _refetch_acts(self, acts: list) -> list:
+        _, values = self.req_act(acts)
+        return values if values else []
+
+    def _get_easymesh_controller(self) -> dict | None:
+        # LAN MAC/IP of the router itself from its EasyMesh AP device entry (stack 1,0,0,0,0,0).
+        # The MAC matches the one DEV2_ADT_LAN reports, so the router keeps its identity.
+        try:
+            _, values = self.req_act([self.ActItem(self.ActItem.GL, 'DEV2_WIFI_APDEV')])
+        except Exception:
+            return None
+        for val in self._to_list(values[0] if values else None):
+            if val.get('stack') == '1,0,0,0,0,0' and val.get('MACAddress') and val.get('X_TP_IPAddress'):
+                return {'MACAddress': val['MACAddress'], 'IPAddress': val['X_TP_IPAddress']}
+        return None
+
+    def _get_easymesh_devices(self) -> dict:
+        # Clients as listed by the EasyMesh controller's Network Map: Wi-Fi stations and wired hosts.
+        # Probe once; latch off on error or success-without-data so EX920-style firmwares do not
+        # re-hit missing OIDs on every empty host-table poll. Empty lists [] stay supported.
+        if not self._easymesh_assoc_support:
+            return {}
+        try:
+            _, values = self.req_act([
+                self.ActItem(self.ActItem.GL, 'DEV2_WIFI_APDEV_ASSOCDEV'),
+                self.ActItem(self.ActItem.GL, 'DEV2_WIFI_APDEV_ETHASSOCDEV'),
+            ])
+        except Exception:
+            self._easymesh_assoc_support = False
+            return {}
+
+        assoc = values[0] if values else None
+        eth = values[1] if values and len(values) > 1 else None
+        if assoc is None and eth is None:
+            self._easymesh_assoc_support = False
+            return {}
+
+        devices = {}
+        for val in self._to_list(assoc):
+            if int(val.get('active', '0') or '0') == 0 or not val.get('MACAddress'):
+                continue
+            stack = val.get('stack', '').split(',')
+            # 3rd stack field is the BSS; only the first (primary SSID) is known to be the host network.
+            # Other BSS indexes (guest/IoT) stay UNKNOWN — mapping is unverified on these firmwares.
+            if len(stack) > 2 and stack[2] == '1':
+                conn = self.EASYMESH_RADIO_TYPES.get(stack[1], Connection.UNKNOWN)
+            else:
+                conn = Connection.UNKNOWN
+            devices[val['MACAddress']] = Device(conn,
+                                                get_mac(val['MACAddress']),
+                                                get_ip(val.get('X_TP_IPAddress') or '0.0.0.0'),
+                                                val.get('X_TP_HostName', ''))
+        for val in self._to_list(eth):
+            if int(val.get('active', '0') or '0') == 0 or not val.get('MACAddress'):
+                continue
+            devices[val['MACAddress']] = Device(Connection.WIRED,
+                                                get_mac(val['MACAddress']),
+                                                get_ip(val.get('IPAddress') or '0.0.0.0'),
+                                                val.get('X_TP_HostName', ''))
+
+        return devices
+
     def get_status(self) -> Status:
         status = Status()
         wan_attrs = ['enable', 'MACAddr', 'connIPv4Address', 'connIPv4Gateway']
@@ -174,8 +333,68 @@ class TPLinkEXClient(TPLinkMRClientBase):
         ]
 
         _, values = self.req_act(acts)
+        if not values:
+            values = []
+        while len(values) < 6:
+            values.append(None)
 
-        if not values or not values[0]:
+        # status.htm exposes MEM/PROC; networkMap.htm exposes LAN/WAN/Wi-Fi/hosts.
+        # Request status first, then map last so the session ends on the home page.
+        used_status_page = False
+        if self._ui_page_retry_status and (
+                self._act_data_missing(values[4]) or self._act_data_missing(values[5])):
+            try:
+                self._request_ui_page('main/status.htm')
+                used_status_page = True
+                mem_proc = self._refetch_acts([acts[4], acts[5]])
+                if len(mem_proc) > 0 and not self._act_data_missing(mem_proc[0]):
+                    values[4] = mem_proc[0]
+                    self._ui_page_access_quirk = True
+                if len(mem_proc) > 1 and not self._act_data_missing(mem_proc[1]):
+                    values[5] = mem_proc[1]
+                    self._ui_page_access_quirk = True
+                if self._act_data_missing(values[4]) and self._act_data_missing(values[5]):
+                    self._ui_page_retry_status = False
+            except Exception as e:
+                if self._logger:
+                    self._logger.debug('TplinkRouter - EX - UI page retry (status.htm) failed: %s', e)
+
+        map_needed = (
+                self._act_data_missing(values[0])
+                or self._act_data_missing(values[2])
+                or self._act_data_missing(values[3]))
+        if self._ui_page_retry_map and map_needed:
+            try:
+                self._request_ui_page('main/networkMap.htm')
+                used_status_page = False
+                map_vals = self._refetch_acts(acts[0:4])
+                recovered = False
+                for i in range(min(4, len(map_vals))):
+                    if not self._act_data_missing(map_vals[i]):
+                        if self._act_data_missing(values[i]):
+                            recovered = True
+                        values[i] = map_vals[i]
+                if recovered:
+                    self._ui_page_access_quirk = True
+                if self._act_data_missing(values[2]) and self._act_data_missing(values[3]):
+                    # Still no Wi-Fi/hosts after the map page → firmware lacks them
+                    self._ui_page_retry_map = False
+            except Exception as e:
+                if self._logger:
+                    self._logger.debug('TplinkRouter - EX - UI page retry (networkMap.htm) failed: %s', e)
+        elif used_status_page and self._ui_page_access_quirk:
+            # MEM/PROC came from status.htm while map data was already in hand; restore
+            # the usual home-page session context without another act round-trip.
+            try:
+                self._request_ui_page('main/networkMap.htm')
+            except Exception:
+                pass
+
+        if values and self._act_data_missing(values[0]):
+            # Same EasyMesh controller firmwares may also answer DEV2_ADT_LAN without data
+            values[0] = self._get_easymesh_controller()
+
+        if not values or self._act_data_missing(values[0]):
             raise ClientError('TplinkRouter - EX - DEV2_ADT_LAN returned no data')
 
         if values[0].__class__ == list:
@@ -192,8 +411,21 @@ class TPLinkEXClient(TPLinkMRClientBase):
             status._wan_macaddr = get_mac(item['MACAddr']) if item.get('MACAddr') else None
             status._wan_ipv4_addr = get_ip(item['connIPv4Address']) if item.get('connIPv4Address') else None
             status._wan_ipv4_gateway = get_ip(item['connIPv4Gateway']) if item.get('connIPv4Address') else None
+            conn_status = item.get('connStatusV4')
+            status.internet_status = conn_status.lower() if conn_status else None
             uptime = item.get('X_TP_Uptime', '')
             status.wan_ipv4_uptime = int(uptime) if str(uptime or '').isdigit() else None
+
+        ipv6_wan = self._probe_wan_ipv6_detail()
+        if ipv6_wan is not None:
+            for item in self._select_wan(ipv6_wan):
+                if item.get('connIPv6Address'):
+                    status._wan_ipv6_addr = get_ipv6(item['connIPv6Address'])
+                enabled = self._optional_bool_int(item.get('connIPv6Enabled'))
+                if enabled is not None:
+                    status.wan_ipv6_enabled = enabled
+                if 'connType' in item:
+                    status.conn_type = item.get('connType') or ''
 
         if len(values) > 2 and values[2]:
             networks = values[2] if values[2].__class__ == list else [values[2]]
@@ -255,6 +487,19 @@ class TPLinkEXClient(TPLinkMRClientBase):
             if int(val['active']) == 0:
                 continue
             conn = self.CLIENT_TYPES.get(int(val['X_TP_LanConnType']), Connection.UNKNOWN)
+            devices[val['physAddress']] = Device(conn,
+                                                 get_mac(val['physAddress']),
+                                                 get_ip(val['IPAddress']),
+                                                 val['hostName'])
+
+        # Some EasyMesh controller firmwares (e.g. VX231v 231.0.25) stop filling DEV2_HOST_ENTRY while
+        # the web UI keeps listing clients from the EasyMesh association tables. Only consulted when
+        # the host table is empty, so routers with a populated host table are unaffected.
+        if not devices:
+            devices = self._get_easymesh_devices()
+
+        for device in devices.values():
+            conn = device.type
             if conn == Connection.WIRED:
                 status.wired_total += 1
             elif conn.is_guest_wifi():
@@ -268,11 +513,6 @@ class TPLinkEXClient(TPLinkMRClientBase):
             else:
                 # Unknown / unmapped X_TP_LanConnType — still count toward totals
                 status.wifi_clients_total += 1
-
-            devices[val['physAddress']] = Device(conn,
-                                                 get_mac(val['physAddress']),
-                                                 get_ip(val['IPAddress']),
-                                                 val['hostName'])
 
         # Some firmwares (e.g. EX920) leave DEV2_MEM_STATUS / DEV2_PROC_STATUS
         # empty (success with no data); slots stay None so indexes do not shift.
@@ -299,9 +539,25 @@ class TPLinkEXClient(TPLinkMRClientBase):
             self.ActItem(self.ActItem.GL, 'DEV2_DHCPV4_POOL_STATICADDR', attrs=['enable', 'chaddr', 'yiaddr']),
         ]
         _, values = self.req_act(acts)
+        data = values[0] if values else None
+
+        # Only dhcp.htm (and a few siblings) expose DEV2_DHCPV4_POOL_STATICADDR on
+        # page-ACL firmwares; retry once then latch off when still empty.
+        if self._act_data_missing(data) and self._ui_page_retry_dhcp:
+            try:
+                self._request_ui_page('main/dhcp.htm')
+                values = self._refetch_acts(acts)
+                data = values[0] if values else None
+                if not self._act_data_missing(data):
+                    self._ui_page_access_quirk = True
+                else:
+                    self._ui_page_retry_dhcp = False
+            except Exception as e:
+                if self._logger:
+                    self._logger.debug('TplinkRouter - EX - UI page retry (dhcp.htm) failed: %s', e)
 
         ipv4_reservations = []
-        for item in self._to_list(values[0] if values else None):
+        for item in self._to_list(data):
             ipv4_reservations.append(
                 IPv4Reservation(
                     get_mac(item['chaddr']),
@@ -318,9 +574,23 @@ class TPLinkEXClient(TPLinkMRClientBase):
                          attrs=['IPAddress', 'physAddress', 'hostName', 'leaseTimeRemaining']),
         ]
         _, values = self.req_act(acts)
+        data = values[0] if values else None
+
+        if self._act_data_missing(data) and self._ui_page_retry_leases:
+            try:
+                self._request_ui_page('main/networkMap.htm')
+                values = self._refetch_acts(acts)
+                data = values[0] if values else None
+                if not self._act_data_missing(data):
+                    self._ui_page_access_quirk = True
+                else:
+                    self._ui_page_retry_leases = False
+            except Exception as e:
+                if self._logger:
+                    self._logger.debug('TplinkRouter - EX - UI page retry (networkMap.htm/leases) failed: %s', e)
 
         dhcp_leases = []
-        for item in self._to_list(values[0] if values else None):
+        for item in self._to_list(data):
             lease_time = item['leaseTimeRemaining']
             dhcp_leases.append(
                 IPv4DHCPLease(
@@ -330,6 +600,13 @@ class TPLinkEXClient(TPLinkMRClientBase):
                     str(timedelta(seconds=int(lease_time))) if (lease_time.isdigit()
                                                                 and int(lease_time)) > 0 else 'Permanent',
                 ))
+
+        # EasyMesh controllers may leave DEV2_HOST_ENTRY empty; association tables have no lease
+        # remaining, so report Permanent (same as a static/zero leaseTimeRemaining row).
+        if not dhcp_leases:
+            for device in self._get_easymesh_devices().values():
+                dhcp_leases.append(
+                    IPv4DHCPLease(device.macaddress, device.ipaddress, device.hostname, 'Permanent'))
 
         return dhcp_leases
 
@@ -342,6 +619,10 @@ class TPLinkEXClient(TPLinkMRClientBase):
             self.ActItem(self.ActItem.GL, 'DEV2_ADT_WAN', attrs=wan_attrs),
         ]
         _, values = self.req_act(acts)
+
+        if values and not values[0]:
+            # Same EasyMesh controller path as get_status() when DEV2_ADT_LAN has no data
+            values[0] = self._get_easymesh_controller()
 
         if values and values[0] and values[0].__class__ == list and len(values[0]) > 0:
             values[0] = values[0][0]
@@ -367,6 +648,27 @@ class TPLinkEXClient(TPLinkMRClientBase):
             ipv4_status._wan_ipv4_snddns = get_ip(dns[1] if len(dns) > 1 else '0.0.0.0')
 
         return ipv4_status
+
+    def get_ipv6_status(self) -> IPv6Status:
+        wan_detail = self._probe_wan_ipv6_detail()
+
+        ipv6_status = IPv6Status()
+        for item in self._select_wan(wan_detail):
+            enabled = self._optional_bool_int(item.get('connIPv6Enabled'))
+            if enabled is not None:
+                ipv6_status.wan_ipv6_enabled = enabled
+            ipv6_status._wan_ipv6_conn_status = item.get('connStatusV6', '')
+            ipv6_status._wan_ipv6_addr_type = item.get('connIPv6AddressType', '')
+            ipv6_status._wan_ipv6_conntype = get_value(item, ['connType'], '')
+            ipv6_status._wan_ipv6_addr = get_ipv6(get_value(item, ['connIPv6Address'], '::'))
+            ipv6_status._wan_ipv6_gateway = get_ipv6(get_value(item, ['connIPv6Gateway'], '::'))
+            dns = get_value(item, ['connIPv6DnsServer'], '').split(',')
+            ipv6_status._wan_ipv6_pridns = get_ipv6(dns[0] if len(dns) > 0 else '::')
+            ipv6_status._wan_ipv6_snddns = get_ipv6(dns[1] if len(dns) > 1 else '::')
+            # DEV2_ADT_WAN exposes prefix length only; no site-prefix address on EX520v.
+            ipv6_status._ipv6_site_prefix_length = item.get('connIPv6PrefixLength', '')
+
+        return ipv6_status
 
     def set_wifi(self, wifi: Connection, enable: bool) -> None:
         if wifi not in self.WIFI_SET:

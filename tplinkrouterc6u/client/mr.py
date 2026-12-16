@@ -15,6 +15,9 @@ from tplinkrouterc6u.common.dataclass import (
     Firmware,
     Status,
     Device,
+    MeshNode,
+    MeshApClients,
+    MeshClient,
     IPv4Reservation,
     IPv4DHCPLease,
     IPv4Status,
@@ -103,6 +106,8 @@ class TPLinkMRClientBase(AbstractRouter):
         self._seq = None
         self._ipv6_support = True
         self._usage_support = True
+        self._onemesh = True
+        self._onemesh_probe = True
         self._url_rsa_key = 'cgi/getParm'
 
         self._encryption = EncryptionWrapperMR()
@@ -191,8 +196,10 @@ class TPLinkMRClientBase(AbstractRouter):
             status._wan_ipv4_addr = get_ip(item['externalIPAddress'])
             status._wan_ipv4_gateway = get_ip(item['defaultGateway'])
             status.conn_type = item.get('name', '')
+            conn_status = item.get('connectionStatus')
+            status.internet_status = conn_status.lower() if conn_status else None
             if 'eth' in item.get('X_TP_IfName', ''):
-                status.ewan_connected = item.get('connectionStatus') == 'Connected'
+                status.ewan_connected = (conn_status or '').lower() == 'connected'
 
         if values['2'].__class__ != list:
             status.wifi_2g_enable = bool(int(values['2']['enable']))
@@ -320,6 +327,185 @@ class TPLinkMRClientBase(AbstractRouter):
         status.clients_total = status.wired_total + status.wifi_clients_total + status.guest_clients_total
 
         return status
+
+    def get_mesh_nodes(self) -> list[MeshNode]:
+        """Return nodes reported by the main OneMesh router.
+
+        Returns an empty list on routers that do not run OneMesh: they answer
+        the OID with an error, which latches ``_onemesh`` off so later
+        ``get_mesh_nodes`` / ``get_mesh_clients`` calls skip the probe.
+        """
+        data = self._load_onemesh_topo()
+        if not data:
+            return []
+        return self._parse_onemesh_nodes(data)
+
+    def get_mesh_clients(self) -> list[MeshApClients]:
+        """Return mesh APs with the clients reported by each.
+
+        OneMesh returns nodes and clients in one ``ONEMESH_TOPO`` payload.
+        Returns an empty list on routers without OneMesh
+        (same latch as ``get_mesh_nodes``).
+        """
+        data = self._load_onemesh_topo()
+        if not data:
+            return []
+        return self._parse_onemesh_clients(data)
+
+    def _load_onemesh_topo(self) -> dict | None:
+        """Probe OneMesh, refresh topology, return the parsed JSON dict.
+
+        A successful empty topology is ``{}`` (callers treat it as no nodes).
+        Unsupported OIDs or request/parse errors latch ``_onemesh`` off and
+        return ``None``. The read-only ``GET ONEMESH`` probe always runs before
+        ``SET ONEMESH_RT``, including when ``get_mesh_clients`` is called first.
+        """
+        if not self._onemesh:
+            return None
+
+        if self._onemesh_probe:
+            self._onemesh_probe = False
+            try:
+                acts = [self.ActItem(self.ActItem.GET, 'ONEMESH')]
+                _, values = self.req_act(acts)
+            except Exception:
+                self._onemesh = False
+                return None
+            if not values:
+                self._onemesh = False
+                return None
+
+        try:
+            # Firmware needs SET ONEMESH_RT before GL ONEMESH_TOPO returns data.
+            acts = [self.ActItem(self.ActItem.SET, 'ONEMESH_RT', attrs=['action=1'])]
+            self.req_act(acts)
+
+            acts = [self.ActItem(self.ActItem.GL, 'ONEMESH_TOPO')]
+            _, topo_values = self.req_act(acts)
+
+            if not topo_values:
+                return {}
+
+            chunks = []
+            for item in self._to_list(topo_values):
+                if isinstance(item, dict) and item.get('topo') is not None:
+                    chunks.append(unescape_act_attr_value(item['topo']))
+            if not chunks:
+                return {}
+            return json_loads(''.join(chunks))
+        except Exception:
+            self._onemesh = False
+            return None
+
+    @staticmethod
+    def _mesh_optional_int(value) -> int | None:
+        try:
+            if value is None or (isinstance(value, str) and not value.strip()):
+                return None
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _mesh_item_list(value) -> list:
+        return value if isinstance(value, list) else []
+
+    def _parse_onemesh_nodes(self, data: dict) -> list[MeshNode]:
+        # Same MeshNode fields as C6U OneMesh; MR/VR act payloads use short keys
+        # (sclis / ncli_num / signal). Richer radio metrics come from get_mesh_clients().
+        mesh_nodes = []
+        main = MeshNode()
+        main._macaddr = get_mac(data['mac']) if data.get('mac') else None
+        main._ipaddr = get_ip(data['ip']) if data.get('ip') else None
+        main.name = data.get('name')
+        main.model = data.get('model')
+        main.role = 'main_router'
+        main.device_type = data.get('device_type')
+        main.mesh_type = 'onemesh'
+        main.client_num = self._mesh_optional_int(data.get('ncli_num'))
+        mesh_nodes.append(main)
+
+        for item in self._mesh_item_list(data.get('sclis')):
+            if not isinstance(item, dict):
+                continue
+            mesh_node = MeshNode()
+            mesh_node._macaddr = get_mac(item['mac']) if item.get('mac') else None
+            mesh_node._ipaddr = get_ip(item['ip']) if item.get('ip') else None
+            if main._macaddr is not None:
+                mesh_node._parent_macaddr = main._macaddr
+            mesh_node.name = item.get('name')
+            mesh_node.model = item.get('model')
+            mesh_node.role = 'extender'
+            mesh_node.status = item.get('status')
+            mesh_node.device_type = item.get('device_type')
+            mesh_node.mesh_type = 'onemesh'
+            mesh_node.location = item.get('location')
+            mesh_node.client_num = self._mesh_optional_int(item.get('ncli_num'))
+            # VR400 OneMesh reports a bar-style level in ``signal`` (same field
+            # family as C6U OneMesh signal_strength), so it lands in signal_level.
+            mesh_node.signal_level = self._mesh_optional_int(item.get('signal'))
+            mesh_nodes.append(mesh_node)
+
+        return mesh_nodes
+
+    def _parse_onemesh_clients(self, data: dict) -> list[MeshApClients]:
+        mesh_sclient_data: list[MeshApClients] = []
+
+        clients: list[MeshClient] = []
+        for item in self._mesh_item_list(data.get('nclis')):
+            if not isinstance(item, dict) or not item.get('mac'):
+                continue
+            client = MeshClient()
+            client._macaddr = get_mac(item['mac'])
+            if item.get('ip'):
+                client._ipaddr = get_ip(item['ip'])
+            client.hostname = item.get('name')
+            # Main-node clients may use wire_type; fall back to connection_type.
+            client.connection_type = item.get('wire_type') or item.get('connection_type')
+            client.guest = item.get('guest')
+            client.device_type = item.get('device_type')
+            clients.append(client)
+
+        if data.get('mac'):
+            ap_entry = MeshApClients()
+            ap_entry._macaddr = get_mac(data['mac'])
+            ap_entry.name = data.get('name')
+            ap_entry.clients = clients
+            mesh_sclient_data.append(ap_entry)
+
+        for ap in self._mesh_item_list(data.get('sclis')):
+            if not isinstance(ap, dict) or not ap.get('mac'):
+                continue
+            clients = []
+            for nclient in self._mesh_item_list(ap.get('nclis')):
+                if not isinstance(nclient, dict) or not nclient.get('mac'):
+                    continue
+                client = MeshClient()
+                client._macaddr = get_mac(nclient['mac'])
+                if nclient.get('ip'):
+                    client._ipaddr = get_ip(nclient['ip'])
+                client.hostname = nclient.get('name')
+                client.connection_type = nclient.get('connection_type') or nclient.get('wire_type')
+                client.guest = nclient.get('guest')
+                client.device_type = nclient.get('device_type')
+                clients.append(client)
+
+            ap_entry = MeshApClients()
+            ap_entry.name = ap.get('name')
+            ap_entry._macaddr = get_mac(ap['mac'])
+            if ap.get('mac_24g'):
+                ap_entry._macaddr_24g = get_mac(ap['mac_24g'])
+            if ap.get('mac_5g'):
+                ap_entry._macaddr_5g = get_mac(ap['mac_5g'])
+            if ap.get('mac_6g'):
+                ap_entry._macaddr_6g = get_mac(ap['mac_6g'])
+            ap_entry.link_speed_24g = self._mesh_optional_int(ap.get('link_speed_24g'))
+            ap_entry.link_speed_5g = self._mesh_optional_int(ap.get('link_speed_5g'))
+            ap_entry.link_speed_6g = self._mesh_optional_int(ap.get('link_speed_6g'))
+            ap_entry.clients = clients
+            mesh_sclient_data.append(ap_entry)
+
+        return mesh_sclient_data
 
     def get_ipv4_reservations(self) -> List[IPv4Reservation]:
         acts = [
@@ -666,15 +852,24 @@ class TPLinkMRClientBase(AbstractRouter):
             # assert return code
             assert self._parse_ret_val(response) == self.HTTP_RET_OK
 
-            # parse public key
+            # parse public key - classic firmwares return inline JS vars
+            # (var ee="..."; var nn="..."; var seq="...";), newer ones
+            # (e.g. Archer MR600 v5 fw 1.7.0) return the same RSA key as JSON:
+            # {"ee":"010001","nn":"...","userSetting":1,"seq":"...","ret":0}
             ee = search('var ee="(.*)";', response)
             nn = search('var nn="(.*)";', response)
             seq = search('var seq="(.*)";', response)
 
-            assert ee and nn and seq
-            ee = ee.group(1)
-            nn = nn.group(1)
-            seq = seq.group(1)
+            if ee and nn and seq:
+                ee = ee.group(1)
+                nn = nn.group(1)
+                seq = seq.group(1)
+            else:
+                # Plain JSON, or JSON embedded in an act-style wrapper.
+                parsed = self._loads_json_payload(response)
+                ee = parsed['ee']
+                nn = parsed['nn']
+                seq = str(parsed['seq'])
             assert len(ee) == 6
             assert len(nn) == 128
             assert seq.isnumeric()
@@ -687,6 +882,18 @@ class TPLinkMRClientBase(AbstractRouter):
             raise ClientException(error)
 
         return nn, ee, int(seq)
+
+    @staticmethod
+    def _loads_json_payload(response_text: str) -> dict:
+        """Parse a JSON object, including when it sits inside an act wrapper."""
+        try:
+            return json_loads(response_text)
+        except Exception:
+            start = response_text.find('{')
+            end = response_text.rfind('}')
+            if start < 0 or end <= start:
+                raise
+            return json_loads(response_text[start:end + 1])
 
     def _req_login(self) -> None:
         """
@@ -719,11 +926,15 @@ class TPLinkMRClientBase(AbstractRouter):
         ret_code = self._parse_ret_val(response)
         error = ''
         if ret_code == self.HTTP_ERR_USER_PWD_NOT_CORRECT:
+            # Classic firmwares include auth-times JS vars; JSON firmwares (MR600 v5
+            # 1.7.0) may only return {"ret":71233} — still raise a clear ClientException.
             info = search('var currAuthTimes=(.*);\nvar currForbidTime=(.*);', response)
-            assert info is not None
-
-            error = self.ROUTER_NAME + ' - Login failed, wrong password. Auth times: {}/5, Forbid time: {}'.format(
-                info.group(1), info.group(2))
+            if info is not None:
+                error = (self.ROUTER_NAME
+                         + ' - Login failed, wrong password. Auth times: {}/5, Forbid time: {}'
+                         .format(info.group(1), info.group(2)))
+            else:
+                error = self.ROUTER_NAME + ' - Login failed, wrong password'
         elif ret_code == self.HTTP_ERR_USER_BAD_REQUEST:
             error = self.ROUTER_NAME + ' - Login failed. Generic error code: {}'.format(ret_code)
         elif ret_code != self.HTTP_RET_OK:
@@ -796,6 +1007,11 @@ class TPLinkMRClientBase(AbstractRouter):
             return code (int)
         """
         result = search(r'\$\.ret=(.*);', response_text)
+        if result is None:
+            # some firmwares (e.g. Archer MR600 v5 fw 1.7.0) answer with JSON instead,
+            # either plain ('{"ret":0}', the JSON RSA key) or embedded in an act
+            # response ('[cgi]0\n{"ret":0}[error]0\n' for /cgi/logout)
+            result = search(r'"ret"\s*:\s*"?(\d+)"?', response_text)
         assert result is not None
         assert result.group(1).isnumeric()
 

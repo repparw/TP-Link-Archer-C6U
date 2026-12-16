@@ -15,6 +15,7 @@ from tplinkrouterc6u.common.dataclass import (
     IPv4Status,
     Firmware,
     WifiStatus,
+    RepeaterStatus,
 )
 from tplinkrouterc6u.common.exception import ClientException, ClientError
 
@@ -32,7 +33,13 @@ class TplinkRE813XERouter(AbstractRouter):
     RE813XE-oriented host Wi-Fi writes use ``disabled_all`` (packet-captured).
     RE700X-style guest status uses ``admin/status?form=guest`` and
     ``admin/extend?form=guest_settings`` when present; missing endpoints are
-    ignored so one client covers both firmwares.
+    ignored so one client covers both firmwares. A form answered with
+    ``no such callback`` (guest or otherwise) is not asked again on later
+    polls; other optional errors are swallowed for that poll only.
+
+    In repeater mode, ``get_repeater_status()`` reads the wireless backhaul.
+    A form the firmware answers with "no such callback" is not asked again;
+    any other error is raised and the form is read again on the next call.
     """
 
     def __init__(
@@ -73,10 +80,27 @@ class TplinkRE813XERouter(AbstractRouter):
         # the firmware likely lacks the endpoint — stop asking every poll.
         self._perf_status = True
         self._perf_ok = False
+        # Forms the firmware answered with "no such callback" (repeater and
+        # optional get_status paths such as guest). Only that explicit reply
+        # marks a form unsupported; other errors are not latched.
+        self._unsupported_forms: set[str] = set()
 
     @staticmethod
     def _str2bool(v) -> bool | None:
         return str(v).lower() in ('yes', 'true', 'on', '1') if v is not None else None
+
+    @staticmethod
+    def _to_int(value) -> int | None:
+        if value is None or value == '':
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _to_str(value) -> str | None:
+        return None if value is None else str(value)
 
     @staticmethod
     def _map_wire_type(data: str | None, host: bool = True) -> Connection:
@@ -98,10 +122,30 @@ class TplinkRE813XERouter(AbstractRouter):
             return Connection.IOT_6G
         return Connection.UNKNOWN
 
+    def _request_if_supported(self, path: str) -> dict:
+        if path in self._unsupported_forms:
+            return {}
+        try:
+            data = self.request(path, 'operation=read')
+        except ClientError as e:
+            if 'no such callback' not in str(e):
+                raise
+            self._unsupported_forms.add(path)
+            return {}
+        return data if isinstance(data, dict) else {}
+
     def _request_optional(self, path: str, data: str = 'operation=read'):
+        # Soft-optional: any ClientError is ignored for this poll. Forms the
+        # firmware answers with "no such callback" are remembered so later
+        # get_status() cycles do not re-hit them (HA #459: RE505X / RE705X
+        # guest endpoints blocked the HA sync worker on every poll / shutdown).
+        if path in self._unsupported_forms:
+            return None
         try:
             return self.request(path, data)
-        except ClientError:
+        except ClientError as e:
+            if 'no such callback' in str(e):
+                self._unsupported_forms.add(path)
             return None
 
     @staticmethod
@@ -112,8 +156,13 @@ class TplinkRE813XERouter(AbstractRouter):
             get_ip(item.get('ipaddr', item.get('ip', ''))),
             item.get('name', ''),
         )
-        device.down_speed = item.get('rxrate', item.get('rx_rate'))
-        device.up_speed = item.get('txrate', item.get('tx_rate'))
+        # rxrate / txrate are PHY link rates in Mbps, so they belong in rx_rate / tx_rate.
+        # down_speed / up_speed keep the same values for backward compatibility; removing
+        # that duplicate is a separate, announced change.
+        device.rx_rate = TplinkRE813XERouter._to_int(item.get('rxrate', item.get('rx_rate')))
+        device.tx_rate = TplinkRE813XERouter._to_int(item.get('txrate', item.get('tx_rate')))
+        device.down_speed = device.rx_rate
+        device.up_speed = device.tx_rate
         return device
 
     def get_firmware(self) -> Firmware:
@@ -340,6 +389,42 @@ class TplinkRE813XERouter(AbstractRouter):
                 if not self._perf_ok:
                     self._perf_status = False
 
+        return status
+
+    def get_repeater_status(self) -> RepeaterStatus:
+        """Wireless backhaul of the extender in repeater mode.
+
+        Reads ``admin/status?form=rootAP`` (upstream access point, RSSI, PHY rates),
+        ``admin/status?form=repeater`` (connection and internet state) and
+        ``admin/easy_mesh?form=mesh_info`` (mesh enable and sync state).
+        """
+        root = self._request_if_supported('admin/status?form=rootAP')
+        repeater = self._request_if_supported('admin/status?form=repeater')
+        mesh = self._request_if_supported('admin/easy_mesh?form=mesh_info')
+
+        status = RepeaterStatus()
+        status.connection_2g = self._to_str(repeater.get('repeater_conn_24g'))
+        status.connection_5g = self._to_str(repeater.get('repeater_conn_5g'))
+        status.internet_status = self._to_str(repeater.get('internet_status'))
+        status.ipconn_status = self._to_str(repeater.get('ipconn_status'))
+        status.ssid_2g = self._to_str(root.get('ap_ssid_24g'))
+        status.ssid_5g = self._to_str(root.get('ap_ssid_5g'))
+        if root.get('ap_mac_24g'):
+            status._bssid_2g = get_mac(root['ap_mac_24g'])
+        if root.get('ap_mac_5g'):
+            status._bssid_5g = get_mac(root['ap_mac_5g'])
+        # RSSI and PHY rates are readings of a live link: report them only for a
+        # connected band, so a dropped backhaul never shows stale values.
+        if status.connected_2g:
+            status.rssi_2g = self._to_int(root.get('ap_rssi_24g'))
+            status.rx_rate_2g = self._to_int(root.get('2grxrate'))
+            status.tx_rate_2g = self._to_int(root.get('2gtxrate'))
+        if status.connected_5g:
+            status.rssi_5g = self._to_int(root.get('ap_rssi_5g'))
+            status.rx_rate_5g = self._to_int(root.get('5grxrate'))
+            status.tx_rate_5g = self._to_int(root.get('5gtxrate'))
+        status.mesh_enable = self._str2bool(mesh.get('mesh_enable'))
+        status.mesh_sync_status = self._to_str(mesh.get('sync_status'))
         return status
 
     def get_ipv4_reservations(self) -> list:

@@ -86,6 +86,7 @@ class Status:
     mem_usage: float | None = None
     cpu_usage: float | None = None
     conn_type: str | None = None
+    internet_status: str | None = None
     clients_down_speed: int | None = None
     clients_up_speed: int | None = None
     devices: list[Device] = field(default_factory=list)
@@ -213,6 +214,89 @@ class MeshNode:
 
 
 @dataclass
+class MeshClient:
+    """A client associated with one mesh access point (``mesh_nclient_list``)."""
+    _macaddr: EUI48 | None = None
+    _ipaddr: IPv4Address | None = None
+    hostname: str | None = None
+    connection_type: str | None = None
+    guest: str | None = None
+    device_type: str | None = None
+    signal: int | None = None
+    rx_rate: int | None = None
+    tx_rate: int | None = None
+    is_wired: bool | None = None
+
+    @property
+    def macaddr(self) -> str | None:
+        return str(self._macaddr) if self._macaddr is not None else None
+
+    @property
+    def macaddress(self) -> EUI48 | None:
+        return self._macaddr
+
+    @property
+    def ipaddr(self) -> str | None:
+        return str(self._ipaddr) if self._ipaddr is not None else None
+
+    @property
+    def ipaddress(self) -> IPv4Address | None:
+        return self._ipaddr
+
+
+@dataclass
+class MeshApClients:
+    """A mesh AP with clients from EasyMesh ``mesh_sclient_detail`` or OneMesh topology."""
+    name: str | None = None
+    _macaddr: EUI48 | None = None
+    _macaddr_24g: EUI48 | None = None
+    _macaddr_5g: EUI48 | None = None
+    _macaddr_6g: EUI48 | None = None
+    link_speed_24g: int | None = None
+    link_speed_5g: int | None = None
+    link_speed_6g: int | None = None
+    signal_level_24g: int | None = None
+    signal_level_5g: int | None = None
+    signal_level_6g: int | None = None
+    signal_strength_24g: int | None = None
+    signal_strength_5g: int | None = None
+    signal_strength_6g: int | None = None
+    clients: list[MeshClient] = field(default_factory=list)
+
+    @property
+    def macaddr(self) -> str | None:
+        return str(self._macaddr) if self._macaddr is not None else None
+
+    @property
+    def macaddress(self) -> EUI48 | None:
+        return self._macaddr
+
+    @property
+    def macaddr_24g(self) -> str | None:
+        return str(self._macaddr_24g) if self._macaddr_24g is not None else None
+
+    @property
+    def macaddress_24g(self) -> EUI48 | None:
+        return self._macaddr_24g
+
+    @property
+    def macaddr_5g(self) -> str | None:
+        return str(self._macaddr_5g) if self._macaddr_5g is not None else None
+
+    @property
+    def macaddress_5g(self) -> EUI48 | None:
+        return self._macaddr_5g
+
+    @property
+    def macaddr_6g(self) -> str | None:
+        return str(self._macaddr_6g) if self._macaddr_6g is not None else None
+
+    @property
+    def macaddress_6g(self) -> EUI48 | None:
+        return self._macaddr_6g
+
+
+@dataclass
 class IPv4Reservation:
     _macaddr: EUI48 | None = None
     _ipaddr: IPv4Address | None = None
@@ -234,6 +318,80 @@ class IPv4Reservation:
     @property
     def ipaddress(self):
         return self._ipaddr
+
+
+@dataclass
+class BlockedDevice:
+    """A device on the Access Control blacklist (Archer C80 / C24, C6U / SG family)."""
+    _macaddr: EUI48
+    hostname: str = ''
+
+    @property
+    def macaddr(self):
+        return str(self._macaddr)
+
+    @property
+    def macaddress(self):
+        return self._macaddr
+
+
+@dataclass
+class AccessControlStatus:
+    """Access Control switch (Archer C80 / C24, C6U / SG family)."""
+    enable: bool
+    # 'blacklist' or 'whitelist'
+    mode: str
+
+
+@dataclass
+class IsolatedDevice:
+    """A device on the Security → Device Isolation list (``iot_security``)."""
+    _macaddr: EUI48
+    hostname: str = ''
+    online: bool | None = None
+    device_type: str | None = None
+
+    @property
+    def macaddr(self):
+        return str(self._macaddr)
+
+    @property
+    def macaddress(self):
+        return self._macaddr
+
+
+@dataclass
+class DeviceIsolationStatus:
+    """Security → Device Isolation (``iot_security``); not guest or AP isolation."""
+    enable: bool | None
+    devices: list[IsolatedDevice] = field(default_factory=list)
+
+
+@dataclass
+class IPv4ReservationsInfo:
+    """IPv4 reservation table plus the capacity the router reports for it.
+
+    ``max_rules`` comes from the ``others.max_rules`` field of the
+    reservation load response (e.g. 64 on Archer AX1800 v1.20); it is None
+    when the firmware does not report a limit.
+    """
+    reservations: list[IPv4Reservation] = field(default_factory=list)
+    max_rules: int | None = None
+
+    @property
+    def used(self) -> int:
+        return len(self.reservations)
+
+    @property
+    def free(self) -> int | None:
+        if self.max_rules is None:
+            return None
+        return max(0, self.max_rules - self.used)
+
+    @property
+    def is_full(self) -> bool:
+        # False when max_rules is unknown — not proof that the table has free slots.
+        return self.max_rules is not None and self.used >= self.max_rules
 
 
 @dataclass
@@ -454,6 +612,12 @@ class LTEStatus:
     total_statistics: int | None = None
     cur_rx_speed: int | None = None
     cur_tx_speed: int | None = None
+    data_limit: int | None = None
+    enable_data_limit: bool | None = None
+    warning_percent: int | None = None
+    enable_payment_day: bool | None = None
+    payment_day: int | None = None
+    adjust_statistics: int | None = None
     sms_unread_count: int | None = None
     sig_level: int | None = None
     rsrp: int | None = None
@@ -517,6 +681,66 @@ class DSLStatus:
     @property
     def is_up(self) -> bool:
         return self.status == 'Up'
+
+
+@dataclass
+class RepeaterStatus:
+    """Wireless backhaul of a range extender in repeater mode, as the extender reports it.
+
+    ``rssi_*`` is the signal of the upstream access point in dBm. ``rx_rate_*`` and
+    ``tx_rate_*`` are PHY link rates in Mbps, not measured throughput. ``bssid_*`` is
+    the MAC address of the upstream access point radio on that band.
+
+    RSSI and PHY rates are ``None`` unless that band's connection reads ``connected``,
+    so a dropped backhaul never shows stale values. This includes an unknown state:
+    ``connection_*`` is ``None`` when the firmware does not report it, and
+    ``'disconnected'`` (or another value) when it does.
+
+    ``mesh_enable`` and ``mesh_sync_status`` are separate on purpose: a node can have
+    mesh enabled but not synced. ``mesh_sync_status`` is the raw firmware value.
+
+    Any other field is ``None`` when the firmware does not report it.
+    """
+    connection_2g: str | None = None
+    connection_5g: str | None = None
+    internet_status: str | None = None
+    ipconn_status: str | None = None
+    ssid_2g: str | None = None
+    ssid_5g: str | None = None
+    _bssid_2g: EUI48 | None = None
+    _bssid_5g: EUI48 | None = None
+    rssi_2g: int | None = None
+    rssi_5g: int | None = None
+    rx_rate_2g: int | None = None
+    tx_rate_2g: int | None = None
+    rx_rate_5g: int | None = None
+    tx_rate_5g: int | None = None
+    mesh_enable: bool | None = None
+    mesh_sync_status: str | None = None
+
+    @property
+    def connected_2g(self) -> bool:
+        return self.connection_2g == 'connected'
+
+    @property
+    def connected_5g(self) -> bool:
+        return self.connection_5g == 'connected'
+
+    @property
+    def bssid_2g(self) -> str | None:
+        return str(self._bssid_2g) if self._bssid_2g is not None else None
+
+    @property
+    def bssid_2g_macaddress(self) -> EUI48 | None:
+        return self._bssid_2g
+
+    @property
+    def bssid_5g(self) -> str | None:
+        return str(self._bssid_5g) if self._bssid_5g is not None else None
+
+    @property
+    def bssid_5g_macaddress(self) -> EUI48 | None:
+        return self._bssid_5g
 
 
 @dataclass
@@ -592,8 +816,8 @@ class PortStatus:
 
 @dataclass
 class RouterPortStatus:
-    # Link state of a router Internet/LAN port (e.g. C5400X Network Map). Unlike PortStatus
-    # (TL-SG108E), this has no admin enable, flow control, LAG or packet counters.
+    # Link state of a router Internet/LAN port (C5400X / C6U / SG / V1_11 Network Map).
+    # Unlike PortStatus (TL-SG108E), this has no admin enable, flow control, LAG or packet counters.
     port: int
     link_up: bool | None = None
     negotiated_speed: int | None = None

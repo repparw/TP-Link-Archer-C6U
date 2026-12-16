@@ -10,7 +10,10 @@ from tplinkrouterc6u.common.package_enum import Connection
 from tplinkrouterc6u.common.exception import ClientException
 from tplinkrouterc6u.common.encryption import EncryptionWrapper
 from tplinkrouterc6u.common.dataclass import Firmware, Status, IPv4Status, IPv6Status, IPv4Reservation
-from tplinkrouterc6u.common.dataclass import IPv4DHCPLease, Device, VPNStatus
+from tplinkrouterc6u.common.dataclass import (
+    IPv4DHCPLease, Device, VPNStatus, BlockedDevice, AccessControlStatus,
+)
+from macaddress import EUI48
 from tplinkrouterc6u.client_abstract import AbstractRouter
 
 
@@ -26,6 +29,10 @@ class RouterConstants:
     IOT_WIFI_5G_REQUEST = '33|2,9,0'
     IPV6_WAN_REQUEST = '45|1,0,0'
     IPV6_SITE_REQUEST = '48|1,0,0'
+    # Access Control (web UI: Advanced > Security > Access Control and the network map Block button).
+    # 58: ctrlEnable / isWhiteList; 73: blackList entries (devName, reserved, mac, devType).
+    ACCESS_CONTROL_SWITCH_REQUEST = '58|1,0,0'
+    ACCESS_CONTROL_BLACKLIST_REQUEST = '73|1,0,0'
 
     CONNECTION_REQUESTS_MAP = {
             Connection.HOST_2G: HOST_WIFI_2G_REQUEST,
@@ -195,6 +202,7 @@ class TplinkC80Router(AbstractRouter):
             'gateway_ip': extract_value(data_blocks[wan_ip_request], "gateway "),
             'uptime': extract_value(data_blocks[wan_ip_request], "upTime "),
             'wan_status': extract_value(data_blocks[wan_ip_request], "status "),
+            'internet_dns_detect': extract_value(data_blocks[wan_ip_request], "internetDnsDetect "),
         }
 
         wifi_status = {}
@@ -214,6 +222,7 @@ class TplinkC80Router(AbstractRouter):
         status._wan_ipv4_gateway = get_ip(network_info['gateway_ip'])
         status.wan_ipv4_uptime = int(network_info['uptime']) // 100
         status.ewan_connected = self._ewan_connected_from_status(network_info['wan_status'])
+        status.internet_status = self._internet_status_from_dns_detect(network_info['internet_dns_detect'])
 
         status.wifi_2g_enable = wifi_status[Connection.HOST_2G]
         status.wifi_5g_enable = wifi_status[Connection.HOST_5G]
@@ -258,6 +267,7 @@ class TplinkC80Router(AbstractRouter):
         status._lan_ipv4_addr = get_ip(lan_info.get('ip') or self._host_ip())
         status._wan_ipv4_addr = get_ip(wan_info.get('ip') or self._host_ip())
         status.ewan_connected = self._ewan_connected_from_status(wan_info.get('status'))
+        status.internet_status = self._internet_status_from_dns_detect(wan_info.get('internetDnsDetect'))
 
         gateway = wan_info.get('gateway') or lan_info.get('gateway')
         if gateway and gateway != '0.0.0.0':
@@ -308,6 +318,104 @@ class TplinkC80Router(AbstractRouter):
         # C80/C24 web UI: wan -linkUp / wan -linkDown (captured in #227).
         text = 'wan -linkUp' if enable else 'wan -linkDown'
         self._post_data(text, code=0, asyn=0)
+
+    def get_access_control(self) -> AccessControlStatus:
+        """Access Control enable flag and blacklist/whitelist mode (Archer C80 / C24)."""
+        request = RouterConstants.ACCESS_CONTROL_SWITCH_REQUEST
+        switch = self._parse_last_values_from_block(
+            self._return_data_block(request).get(request, []))
+        return AccessControlStatus(
+            enable=switch.get('ctrlEnable') == '1',
+            mode='whitelist' if switch.get('isWhiteList') == '1' else 'blacklist',
+        )
+
+    def set_access_control(self, enable: bool | None = None, mode: str | None = None) -> None:
+        """Set Access Control enable and/or mode without touching the blacklist.
+
+        ``mode`` is ``'blacklist'`` or ``'whitelist'``. Pass only the fields you want
+        to change. Enabling and switching to blacklist is explicit — ``block_device``
+        does not do this for you.
+        """
+        if enable is None and mode is None:
+            raise ClientException('set_access_control requires enable and/or mode')
+
+        mode_instruction = None
+        if mode is not None:
+            mode_key = mode.lower()
+            if mode_key not in ('blacklist', 'whitelist'):
+                raise ClientException(
+                    f"Access Control mode must be 'blacklist' or 'whitelist', got {mode!r}")
+            mode_instruction = (
+                'advanced bm -list black' if mode_key == 'blacklist'
+                else 'advanced bm -list white')
+
+        # Enable before mode so a newly turned-on switch lands in the requested list;
+        # disable after mode so restore can put whitelist back before turning off.
+        if enable is True:
+            self._send_instruction('advanced bm -enable')
+        if mode_instruction is not None:
+            self._send_instruction(mode_instruction)
+        if enable is False:
+            self._send_instruction('advanced bm -disable')
+
+    def get_blocked_devices(self) -> list[BlockedDevice]:
+        """Devices on the Access Control blacklist (kept even while Access Control is off or in whitelist mode)."""
+        request = RouterConstants.ACCESS_CONTROL_BLACKLIST_REQUEST
+        entries = self._parse_access_control_entries(
+            self._return_data_block(request).get(request, []))
+
+        devices: list[BlockedDevice] = []
+        for entry in entries:
+            mac = entry.get('mac', '')
+            if not mac or mac == '00-00-00-00-00-00':
+                continue
+            devices.append(BlockedDevice(get_mac(mac), parse.unquote(entry.get('devName', ''))))
+        return devices
+
+    def block_device(self, mac: str, name: str = '') -> None:
+        """Add a device to the Access Control blacklist.
+
+        Does not enable Access Control or change blacklist/whitelist mode — call
+        ``set_access_control`` for that. Already listed MACs are left as they are.
+        """
+        mac = self._format_mac(mac)
+        blocked = {device.macaddr for device in self.get_blocked_devices()}
+        if mac in blocked:
+            return
+        name = parse.quote(name or mac, safe="!~*'()")
+        self._send_instruction(f'advanced bm -add list:black name:{name} mac:{mac}')
+
+    def unblock_device(self, mac: str) -> None:
+        """Remove a device from the Access Control blacklist; enable/mode stay as they are."""
+        self._send_instruction(f'advanced bm rule -del list:black mac:{self._format_mac(mac)}')
+
+    @staticmethod
+    def _format_mac(mac: str) -> str:
+        try:
+            return str(EUI48(mac))  # AA-BB-CC-DD-EE-FF, the form the web UI sends
+        except (ValueError, TypeError) as e:
+            raise ClientException(f'Invalid MAC address: {mac!r}') from e
+
+    def _parse_access_control_entries(self, response_data: list[str]) -> list[dict]:
+        """Parse indexed Access Control rows (no IP filter — blacklist entries have no ip)."""
+        result_dict: dict[int, dict] = defaultdict(dict)
+        for entry in response_data:
+            parts = entry.split(' ', 2)
+            if len(parts) < 2:
+                continue
+            key, id_str = parts[0], parts[1]
+            value = parts[2] if len(parts) == 3 else ''
+            try:
+                result_dict[int(id_str)][key] = value
+            except ValueError:
+                continue
+        return list(result_dict.values())
+
+    def _send_instruction(self, text: str) -> None:
+        response = self._post_data(text, code=0, asyn=0)
+        error_code = (response or '').split('\r\n', 1)[0].strip()
+        if error_code != '00000':
+            raise ClientException(f'Router rejected "{text}": error {error_code or "empty response"}')
 
     def get_ipv4_status(self) -> IPv4Status:
         mac_info_request = "1|1,0,0"
@@ -513,6 +621,15 @@ class TplinkC80Router(AbstractRouter):
             return None
         return wan_status == '1'
 
+    @staticmethod
+    def _internet_status_from_dns_detect(value: str | None) -> str | None:
+        """Map C80 WAN internetDnsDetect ('0'/'1') to Status.internet_status strings."""
+        if value == '1':
+            return 'connected'
+        if value == '0':
+            return 'disconnected'
+        return None
+
     def _return_data_block(self, request_text: str) -> dict[str, str]:
         response_text = self._post_data(request_text)
         matches = TplinkC80Router.DATA_REGEX.findall(response_text)
@@ -524,6 +641,7 @@ class TplinkC80Router(AbstractRouter):
             if line == '00000' or line.startswith('id '):
                 continue
             key, _, value = line.rpartition(' ')
+            key = key.strip()
             if key:
                 values[key] = value.strip()
         return values

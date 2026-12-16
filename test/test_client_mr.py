@@ -1,4 +1,5 @@
 from unittest import main, TestCase
+from json import dumps
 from macaddress import EUI48
 from ipaddress import IPv4Address, IPv6Address
 from datetime import datetime
@@ -23,6 +24,81 @@ from tplinkrouterc6u import (
 
 
 class TestTPLinkMRClient(TestCase):
+    _FAKE_NN = 'AB' * 64
+    _FAKE_EE = '010001'
+
+    def _client_with_rsa_response(self, response: str) -> TPLinkMRClient:
+        client = TPLinkMRClient('', '')
+        client._request = lambda url, *args, **kwargs: (200, response)
+        return client
+
+    def test_req_rsa_key_js_vars(self) -> None:
+        response = ('var ee="{}";\nvar nn="{}";\nvar seq="382829019";\n$.ret=0;'
+                    .format(self._FAKE_EE, self._FAKE_NN))
+        client = self._client_with_rsa_response(response)
+
+        self.assertEqual(client._req_rsa_key(), (self._FAKE_NN, self._FAKE_EE, 382829019))
+
+    def test_req_rsa_key_json(self) -> None:
+        # Archer MR600 v5 fw 1.7.0 returns the RSA key as JSON
+        response = ('{{"ee":"{}","nn":"{}","userSetting":1,"seq":"382829019","ret":0}}'
+                    .format(self._FAKE_EE, self._FAKE_NN))
+        client = self._client_with_rsa_response(response)
+
+        self.assertEqual(client._req_rsa_key(), (self._FAKE_NN, self._FAKE_EE, 382829019))
+
+    def test_req_rsa_key_json_embedded_in_wrapper(self) -> None:
+        response = ('[cgi]0\n{{"ee":"{}","nn":"{}","seq":"382829019","ret":0}}[error]0\n'
+                    .format(self._FAKE_EE, self._FAKE_NN))
+        client = self._client_with_rsa_response(response)
+
+        self.assertEqual(client._req_rsa_key(), (self._FAKE_NN, self._FAKE_EE, 382829019))
+
+    def test_req_rsa_key_json_error_ret(self) -> None:
+        response = '{{"ee":"{}","nn":"{}","seq":"1","ret":1}}'.format(self._FAKE_EE, self._FAKE_NN)
+        client = self._client_with_rsa_response(response)
+
+        with self.assertRaises(ClientException):
+            client._req_rsa_key()
+
+    def test_parse_ret_val_js_and_json(self) -> None:
+        client = TPLinkMRClient('', '')
+
+        self.assertEqual(client._parse_ret_val('$.ret=0;'), 0)
+        self.assertEqual(client._parse_ret_val('{"ret":0}'), 0)
+        self.assertEqual(client._parse_ret_val('{"ret":"0"}'), 0)
+        self.assertEqual(client._parse_ret_val('{"ret":71233}'), 71233)
+        # /cgi/logout answer of Archer MR600 v5 fw 1.7.0
+        self.assertEqual(client._parse_ret_val('[cgi]0\n{"ret":0}[error]0\n'), 0)
+        with self.assertRaises(AssertionError):
+            client._parse_ret_val('garbage')
+
+    def test_req_login_wrong_password_js_and_json(self) -> None:
+        client = TPLinkMRClient('', 'bad')
+        client._nn = self._FAKE_NN
+        client._ee = self._FAKE_EE
+        client._seq = 1
+        client._prepare_data = lambda data, is_login: ('s' * 256, 'cipher')  # type: ignore[method-assign]
+
+        client._request = (  # type: ignore[method-assign]
+            lambda url, *args, **kwargs: (
+                200,
+                '$.ret=71233;\nvar currAuthTimes=2;\nvar currForbidTime=0;',
+            )
+        )
+        with self.assertRaises(ClientException) as js_err:
+            client._req_login()
+        self.assertIn('wrong password', str(js_err.exception))
+        self.assertIn('Auth times: 2/5', str(js_err.exception))
+
+        client._request = (  # type: ignore[method-assign]
+            lambda url, *args, **kwargs: (200, '{"ret":71233}')
+        )
+        with self.assertRaises(ClientException) as json_err:
+            client._req_login()
+        self.assertIn('wrong password', str(json_err.exception))
+        self.assertNotIn('Auth times', str(json_err.exception))
+
     def test_merge_response(self) -> None:
         response = '''[1,1,0,0,0,0]0
 X_TP_MACAddress=mac1
@@ -1918,6 +1994,7 @@ name=wlan1
         status = client.get_status()
 
         self.assertTrue(status.ewan_connected)
+        self.assertEqual(status.internet_status, 'connected')
         self.assertEqual(status.wan_ipv4_addr, '192.168.30.55')
         self.assertEqual(status.conn_type, 'ipoe_1_d')
 
@@ -1951,6 +2028,7 @@ name=wlan1
         status = client.get_status()
 
         self.assertFalse(status.ewan_connected)
+        self.assertEqual(status.internet_status, 'disconnected')
 
     def test_get_status_ewan_none_without_eth_ifname(self) -> None:
         response = '''[1,1,0,0,0,0]0
@@ -1980,6 +2058,113 @@ name=wlan1
         status = client.get_status()
 
         self.assertIsNone(status.ewan_connected)
+        self.assertIsNone(status.internet_status)
+
+    def test_get_status_internet_status_lte_only(self) -> None:
+        """Enabled LTE WAN sets internet_status; ewan_connected stays None without eth."""
+        response = '''[1,1,0,0,0,0]0
+X_TP_MACAddress=a0:28:84:de:dd:5c
+IPInterfaceIPAddress=192.168.4.1
+[2,1,1,0,0,0]1
+enable=0
+MACAddress=
+externalIPAddress=0.0.0.0
+defaultGateway=0.0.0.0
+name=ipoe_1_d
+connectionStatus=Disconnected
+X_TP_IfName=eth1.0
+[3,1,1,0,0,0]1
+enable=1
+MACAddress=bf:75:44:4c:dc:9e
+externalIPAddress=10.20.30.40
+defaultGateway=10.20.30.1
+name=LTE
+connectionStatus=Connected
+X_TP_IfName=lte0
+[1,1,0,0,0,0]2
+enable=1
+X_TP_Band=2.4GHz
+[1,1,0,0,0,0]3
+enable=0
+name=wlan1
+[error]0
+
+'''
+
+        class TPLinkMRClientTest(TPLinkMRClient):
+            def _request(self, url, method='POST', data_str=None, encrypt=False, is_login=False):
+                return 200, response
+
+        client = TPLinkMRClientTest('', '')
+        status = client.get_status()
+
+        self.assertIsNone(status.ewan_connected)
+        self.assertEqual(status.internet_status, 'connected')
+        self.assertEqual(status.conn_type, 'LTE')
+
+    def test_get_status_internet_status_connecting(self) -> None:
+        response = '''[1,1,0,0,0,0]0
+X_TP_MACAddress=a0:28:84:de:dd:5c
+IPInterfaceIPAddress=192.168.4.1
+[1,1,1,0,0,0]1
+enable=1
+MACAddress=bf:75:44:4c:dc:9e
+externalIPAddress=0.0.0.0
+defaultGateway=0.0.0.0
+name=ipoe_1_d
+connectionStatus=Connecting
+X_TP_IfName=eth1.0
+[1,1,0,0,0,0]2
+enable=1
+X_TP_Band=2.4GHz
+[1,1,0,0,0,0]3
+enable=0
+name=wlan1
+[error]0
+
+'''
+
+        class TPLinkMRClientTest(TPLinkMRClient):
+            def _request(self, url, method='POST', data_str=None, encrypt=False, is_login=False):
+                return 200, response
+
+        client = TPLinkMRClientTest('', '')
+        status = client.get_status()
+
+        self.assertFalse(status.ewan_connected)
+        self.assertEqual(status.internet_status, 'connecting')
+
+    def test_get_status_ewan_missing_connection_status(self) -> None:
+        """Missing connectionStatus must not crash eth WAN parsing; fields stay unset/false."""
+        response = '''[1,1,0,0,0,0]0
+X_TP_MACAddress=a0:28:84:de:dd:5c
+IPInterfaceIPAddress=192.168.4.1
+[1,1,1,0,0,0]1
+enable=1
+MACAddress=bf:75:44:4c:dc:9e
+externalIPAddress=192.168.30.55
+defaultGateway=192.168.30.1
+name=ipoe_1_d
+X_TP_IfName=eth1.0
+[1,1,0,0,0,0]2
+enable=1
+X_TP_Band=2.4GHz
+[1,1,0,0,0,0]3
+enable=0
+name=wlan1
+[error]0
+
+'''
+
+        class TPLinkMRClientTest(TPLinkMRClient):
+            def _request(self, url, method='POST', data_str=None, encrypt=False, is_login=False):
+                return 200, response
+
+        client = TPLinkMRClientTest('', '')
+        status = client.get_status()
+
+        self.assertFalse(status.ewan_connected)
+        self.assertIsNone(status.internet_status)
 
     def test_set_ewan_connect_renew(self) -> None:
         wan_common_response = '''[1,0,0,0,0,0]0
@@ -2038,6 +2223,194 @@ WANAccessType=USB_3G
         client.set_ewan_connect(False)
 
         self.assertEqual(check_data, '7\r\n[ACT_DHCP_RELEASE#2,1,1,0,0,0#0,0,0,0,0,0]0,0\r\n\r\n')
+
+    def _onemesh_topo_dict(self) -> dict:
+        return {
+            'mac': '24-00-00-00-00-18',
+            'ip': '192.168.1.1',
+            'name': 'VR400',
+            'model': 'Archer VR400',
+            'device_type': 'WirelessRouter',
+            'ncli_num': 2,
+            'nclis': [
+                {'mac': '34-00-00-00-00-A8', 'name': 'phone', 'ip': '192.168.1.10',
+                 'wire_type': '2.4G', 'guest': 'NON_GUEST', 'device_type': 'phone'},
+                {'name': 'missing-mac-skipped'},
+            ],
+            'sclis': [
+                {
+                    'mac': '60-00-00-00-00-F5',
+                    'ip': '192.168.1.2',
+                    'name': 'RE200',
+                    'model': 'RE200',
+                    'status': 'connected',
+                    'device_type': 'RangeExtender',
+                    'location': 'Upstairs',
+                    'ncli_num': 1,
+                    'signal': 3,
+                    'mac_24g': '60-00-00-00-00-F6',
+                    'mac_5g': '60-00-00-00-00-F7',
+                    'link_speed_24g': 144000,
+                    'link_speed_5g': '867000',
+                    'nclis': [
+                        {'mac': 'E8-00-00-00-00-BE', 'name': 'laptop', 'ip': '192.168.1.20',
+                         'connection_type': '5G', 'device_type': 'pc'},
+                    ],
+                },
+            ],
+        }
+
+    def test_get_mesh_nodes_onemesh(self) -> None:
+        topo = dumps(self._onemesh_topo_dict(), separators=(',', ':'))
+        oids: list[str] = []
+
+        class TPLinkMRClientTest(TPLinkMRClient):
+            def req_act(self, acts):
+                oid = acts[0].oid
+                oids.append(oid)
+                if oid == 'ONEMESH':
+                    return '', {'enable': '1'}
+                if oid == 'ONEMESH_RT':
+                    return '', {}
+                if oid == 'ONEMESH_TOPO':
+                    # Single act row arrives as a dict from req_act / _merge_response.
+                    return '', {'topo': topo}
+                raise ClientError(oid)
+
+        client = TPLinkMRClientTest('', '')
+        nodes = client.get_mesh_nodes()
+
+        self.assertEqual(oids, ['ONEMESH', 'ONEMESH_RT', 'ONEMESH_TOPO'])
+        self.assertTrue(client._onemesh)
+        self.assertFalse(client._onemesh_probe)
+        self.assertEqual(len(nodes), 2)
+        self.assertEqual(nodes[0].role, 'main_router')
+        self.assertTrue(nodes[0].is_main_router)
+        self.assertEqual(nodes[0].mesh_type, 'onemesh')
+        self.assertEqual(nodes[0].macaddr, '24-00-00-00-00-18')
+        self.assertEqual(nodes[0].client_num, 2)
+        self.assertEqual(nodes[1].role, 'extender')
+        self.assertEqual(nodes[1].macaddr, '60-00-00-00-00-F5')
+        self.assertEqual(nodes[1].parent_macaddr, '24-00-00-00-00-18')
+        self.assertEqual(nodes[1].client_num, 1)
+        self.assertEqual(nodes[1].signal_level, 3)
+        self.assertEqual(nodes[1].status, 'connected')
+        self.assertEqual(nodes[1].location, 'Upstairs')
+
+    def test_get_mesh_clients_onemesh(self) -> None:
+        topo = dumps(self._onemesh_topo_dict(), separators=(',', ':'))
+        oids: list[str] = []
+
+        class TPLinkMRClientTest(TPLinkMRClient):
+            def req_act(self, acts):
+                oid = acts[0].oid
+                oids.append(oid)
+                if oid == 'ONEMESH':
+                    return '', {'enable': '1'}
+                if oid == 'ONEMESH_RT':
+                    return '', {}
+                if oid == 'ONEMESH_TOPO':
+                    return '', {'topo': topo}
+                raise ClientError(oid)
+
+        client = TPLinkMRClientTest('', '')
+        # Call clients first: must still probe with GET ONEMESH before SET.
+        result = client.get_mesh_clients()
+
+        self.assertEqual(oids[:3], ['ONEMESH', 'ONEMESH_RT', 'ONEMESH_TOPO'])
+        self.assertEqual(len(result), 2)
+        self.assertEqual(result[0].name, 'VR400')
+        self.assertEqual(result[0].macaddr, '24-00-00-00-00-18')
+        self.assertEqual(len(result[0].clients), 1)
+        self.assertEqual(result[0].clients[0].hostname, 'phone')
+        self.assertEqual(result[0].clients[0].connection_type, '2.4G')
+        self.assertEqual(result[0].clients[0].guest, 'NON_GUEST')
+        self.assertEqual(result[0].clients[0].device_type, 'phone')
+        self.assertEqual(result[1].name, 'RE200')
+        self.assertEqual(result[1].macaddr_24g, '60-00-00-00-00-F6')
+        self.assertEqual(result[1].link_speed_24g, 144000)
+        self.assertEqual(result[1].link_speed_5g, 867000)
+        self.assertEqual(len(result[1].clients), 1)
+        self.assertEqual(result[1].clients[0].connection_type, '5G')
+        self.assertEqual(result[1].clients[0].device_type, 'pc')
+
+    def test_get_mesh_nodes_onemesh_multiline_topo(self) -> None:
+        topo = dumps(self._onemesh_topo_dict(), separators=(',', ':'))
+        mid = len(topo) // 2
+        part1 = topo[:mid]
+        part2 = topo[mid:]
+
+        class TPLinkMRClientTest(TPLinkMRClient):
+            def req_act(self, acts):
+                oid = acts[0].oid
+                if oid == 'ONEMESH':
+                    return '', {'enable': '1'}
+                if oid == 'ONEMESH_RT':
+                    return '', {}
+                if oid == 'ONEMESH_TOPO':
+                    return '', [{'topo': part1}, {'topo': part2}]
+                raise ClientError(oid)
+
+        client = TPLinkMRClientTest('', '')
+        nodes = client.get_mesh_nodes()
+        self.assertEqual(len(nodes), 2)
+        self.assertEqual(nodes[0].name, 'VR400')
+        self.assertEqual(nodes[1].name, 'RE200')
+
+    def test_get_mesh_nodes_returns_empty_when_unsupported(self) -> None:
+        oids: list[str] = []
+
+        class TPLinkMRClientTest(TPLinkMRClient):
+            def req_act(self, acts):
+                oids.append(acts[0].oid)
+                raise ClientError('unsupported')
+
+        client = TPLinkMRClientTest('', '')
+        self.assertEqual(client.get_mesh_nodes(), [])
+        self.assertFalse(client._onemesh)
+        self.assertEqual(oids, ['ONEMESH'])
+        # Latched off: no further OID traffic.
+        self.assertEqual(client.get_mesh_nodes(), [])
+        self.assertEqual(client.get_mesh_clients(), [])
+        self.assertEqual(oids, ['ONEMESH'])
+
+    def test_get_mesh_clients_returns_empty_when_probe_empty(self) -> None:
+        oids: list[str] = []
+
+        class TPLinkMRClientTest(TPLinkMRClient):
+            def req_act(self, acts):
+                oids.append(acts[0].oid)
+                if acts[0].oid == 'ONEMESH':
+                    return '', []
+                raise ClientError(acts[0].oid)
+
+        client = TPLinkMRClientTest('', '')
+        self.assertEqual(client.get_mesh_clients(), [])
+        self.assertFalse(client._onemesh)
+        self.assertEqual(oids, ['ONEMESH'])
+        self.assertNotIn('ONEMESH_RT', oids)
+
+    def test_get_mesh_topo_parse_error_latches_off(self) -> None:
+        oids: list[str] = []
+
+        class TPLinkMRClientTest(TPLinkMRClient):
+            def req_act(self, acts):
+                oid = acts[0].oid
+                oids.append(oid)
+                if oid == 'ONEMESH':
+                    return '', {'enable': '1'}
+                if oid == 'ONEMESH_RT':
+                    return '', {}
+                if oid == 'ONEMESH_TOPO':
+                    return '', {'topo': 'not-json'}
+                raise ClientError(oid)
+
+        client = TPLinkMRClientTest('', '')
+        self.assertEqual(client.get_mesh_nodes(), [])
+        self.assertFalse(client._onemesh)
+        self.assertEqual(oids, ['ONEMESH', 'ONEMESH_RT', 'ONEMESH_TOPO'])
+        self.assertEqual(client.get_mesh_nodes(), [])
+        self.assertEqual(oids, ['ONEMESH', 'ONEMESH_RT', 'ONEMESH_TOPO'])
 
 
 if __name__ == '__main__':

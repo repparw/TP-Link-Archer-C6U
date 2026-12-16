@@ -10,7 +10,10 @@ from tplinkrouterc6u import (
     VpnClientServer,
     VpnClientServerProtocol,
 )
-from test_client_c6u import TestTPLinkClient
+try:
+    from .test_client_c6u import TestTPLinkClient
+except ImportError:
+    from test_client_c6u import TestTPLinkClient
 
 
 class TestTPLinkClientSG(TestTPLinkClient):
@@ -19,6 +22,9 @@ class TestTPLinkClientSG(TestTPLinkClient):
     router_class = TplinkRouterSG
     firmware_path = 'admin/firmware?form=upgrade&operation=read'
     game_accelerator_path = 'admin/smart_network?form=game_accelerator&operation=loadDevice'
+    easymesh_device_list_path = (
+        'admin/easymesh_network?form=get_mesh_device_list_all&operation=read')
+    onemesh_topology_path = 'admin/onemesh_network?form=mesh_topology&operation=read'
     openvpn_config_path = 'admin/openvpn?form=config&operation=read'
     pptpd_config_path = 'admin/pptpd?form=config&operation=read'
     vpn_uses_data_param = False
@@ -31,6 +37,17 @@ class TestTplinkRouterSGUnit(TestCase):
         long_password = 'a' * 126
         client = TplinkRouterSG('http://192.168.0.1', long_password)
         self.assertFalse(client.supports())
+
+    def test_supports_without_sg_certification(self) -> None:
+        """Cert labels are optional; US BE600-style units still use SG crypto (#262)."""
+        client = TplinkRouterSG('http://192.168.0.1', 'testpassword')
+        with patch.object(client, '_check_sg_certification', return_value=False) as check, \
+             patch.object(client, 'authorize') as auth, \
+             patch.object(client, 'logout') as logout:
+            self.assertTrue(client.supports())
+            check.assert_not_called()
+            auth.assert_called_once()
+            logout.assert_called_once()
 
     def test_build_login_signature_real_key_size(self) -> None:
         """Regression test for #171/#185.
@@ -197,7 +214,188 @@ class TestTplinkRouterSGUnit(TestCase):
                 client.authorize()
 
         self.assertIn('Login failed', str(context.exception))
+        self.assertIn('invalid password', str(context.exception))
         self.assertFalse(client._logged)
+
+    @patch('tplinkrouterc6u.client.sg.post')
+    def test_authorize_failure_top_level_errorcode(self, mock_post: Mock) -> None:
+        """BE600-style lockout puts errorcode at the top level (#262)."""
+        pwd_keys_response = Mock()
+        pwd_keys_response.json.return_value = {
+            'data': {'password': ['mock_pwd_nn', '010001']}
+        }
+        auth_keys_response = Mock()
+        auth_keys_response.json.return_value = {
+            'data': {'seq': 100, 'key': ['mock_auth_nn', '010001']}
+        }
+        login_response = Mock()
+        login_response.json.return_value = {'data': 'encrypted_login_blob'}
+        login_response.headers = {}
+        login_response.text = 'mock error response'
+        mock_post.side_effect = [
+            pwd_keys_response, auth_keys_response, login_response,
+        ]
+
+        client = TplinkRouterSG('http://192.168.0.1', 'wrongpassword')
+        login_result = json.dumps({
+            'errorcode': 'exceeded max attempts',
+            'success': False,
+            'data': {'failureCount': 10, 'attemptsAllowed': 0},
+        })
+        with patch.object(client, '_rsa_v15_encrypt', return_value='encrypted_pwd_hex'), \
+             patch.object(client, '_aes_encrypt', return_value='encrypted_data_b64'), \
+             patch.object(client, '_build_login_signature', return_value='mock_sign'), \
+             patch.object(client, '_aes_decrypt', return_value=login_result):
+            with self.assertRaises(ClientException) as context:
+                client.authorize()
+
+        message = str(context.exception)
+        self.assertIn('exceeded max attempts', message)
+        self.assertIn('failureCount=10', message)
+        self.assertIn('attemptsAllowed=0', message)
+        self.assertNotIn('unknown', message)
+        self.assertFalse(client._logged)
+
+    def _key_responses(self) -> tuple[Mock, Mock]:
+        pwd_keys = Mock()
+        pwd_keys.json.return_value = {'data': {'password': ['mock_pwd_nn', '010001']}}
+        auth_keys = Mock()
+        auth_keys.json.return_value = {'data': {'seq': 100, 'key': ['mock_auth_nn', '010001']}}
+        return pwd_keys, auth_keys
+
+    @patch('tplinkrouterc6u.client.sg.post')
+    def test_authorize_https_encrypted_skips_cert_probe(self, mock_post: Mock) -> None:
+        pwd_keys, auth_keys = self._key_responses()
+        login_response = Mock()
+        login_response.json.return_value = {'data': 'encrypted_login_blob'}
+        login_response.headers = {'set-cookie': 'sysauth=test_sysauth_value; path=/'}
+        login_response.text = 'mock response text'
+        mock_post.side_effect = [pwd_keys, auth_keys, login_response]
+
+        client = TplinkRouterSG('https://192.168.0.1', 'testpassword')
+        login_result = json.dumps({'success': True, 'data': {'stok': 'test_stok_12345'}})
+        with patch.object(client, '_rsa_v15_encrypt', return_value='encrypted_pwd_hex'), \
+             patch.object(client, '_aes_encrypt', return_value='encrypted_data_b64'), \
+             patch.object(client, '_build_login_signature', return_value='mock_sign'), \
+             patch.object(client, '_aes_decrypt', return_value=login_result), \
+             patch.object(client, '_check_sg_certification') as cert:
+            client.authorize()
+
+        cert.assert_not_called()
+        self.assertFalse(client._plain_body)
+        self.assertEqual(mock_post.call_count, 3)
+        self.assertTrue(client._logged)
+
+    @patch('tplinkrouterc6u.client.sg.post')
+    def test_authorize_http_no_such_callback_stays_encrypted(self, mock_post: Mock) -> None:
+        pwd_keys, auth_keys = self._key_responses()
+        login_response = Mock()
+        login_response.json.return_value = {'errorcode': 'no such callback', 'success': False}
+        login_response.headers = {}
+        login_response.text = '{"errorcode":"no such callback","success":false}'
+        mock_post.side_effect = [pwd_keys, auth_keys, login_response]
+
+        client = TplinkRouterSG('http://192.168.0.1', 'testpassword')
+        with patch.object(client, '_rsa_v15_encrypt', return_value='encrypted_pwd_hex'), \
+             patch.object(client, '_aes_encrypt', return_value='encrypted_data_b64'), \
+             patch.object(client, '_build_login_signature', return_value='mock_sign'), \
+             patch.object(client, '_aes_decrypt') as decrypt, \
+             patch.object(client, '_check_sg_certification') as cert:
+            with self.assertRaises(ClientException) as context:
+                client.authorize()
+
+        cert.assert_not_called()
+        decrypt.assert_not_called()
+        self.assertIn('no such callback', str(context.exception))
+        self.assertFalse(client._plain_body)
+        self.assertFalse(client._logged)
+        self.assertEqual(mock_post.call_count, 3)
+
+    @patch('tplinkrouterc6u.client.sg.post')
+    def test_authorize_https_no_such_callback_retries_plain(self, mock_post: Mock) -> None:
+        pwd_keys, auth_keys = self._key_responses()
+        encrypted_login = Mock()
+        encrypted_login.json.return_value = {'errorcode': 'no such callback', 'success': False}
+        encrypted_login.headers = {}
+        encrypted_login.text = '{"errorcode":"no such callback","success":false}'
+        config = Mock()
+        config.json.return_value = {'data': {'certification': ['EU CE RED']}}
+        plain_keys = Mock()
+        plain_keys.json.return_value = {'data': {'password': ['plain_nn', '010001']}}
+        plain_login = Mock()
+        plain_login.json.return_value = {'success': True, 'data': {'stok': 'plain_stok'}}
+        plain_login.headers = {'set-cookie': 'sysauth=plain_cookie; path=/'}
+        plain_login.text = '{"success":true}'
+        mock_post.side_effect = [
+            pwd_keys, auth_keys, encrypted_login, config, plain_keys, plain_login,
+        ]
+
+        client = TplinkRouterSG('https://192.168.0.1', 'testpassword')
+        with patch.object(client, '_rsa_v15_encrypt', return_value='encrypted_pwd_hex'), \
+             patch.object(client, '_aes_encrypt', return_value='encrypted_data_b64'), \
+             patch.object(client, '_build_login_signature', return_value='mock_sign'), \
+             patch.object(client, '_aes_decrypt') as decrypt:
+            client.authorize()
+
+            decrypt.assert_not_called()
+            self.assertTrue(client._plain_body)
+            self.assertEqual(client._stok, 'plain_stok')
+            self.assertEqual(client._sysauth, 'plain_cookie')
+            urls = [call.args[0] for call in mock_post.call_args_list]
+            self.assertIn('device_config', urls[3])
+            self.assertIn('sign=mock_sign&data=encrypted_data_b64', mock_post.call_args_list[2].kwargs['data'])
+            plain_body = mock_post.call_args_list[5].kwargs['data']
+            self.assertEqual(plain_body, 'operation=login&password=encrypted_pwd_hex')
+            self.assertNotIn('confirm=true', plain_body)
+
+            mock_post.reset_mock()
+            again_keys = Mock()
+            again_keys.json.return_value = {'data': {'password': ['aa', '010001']}}
+            again_login = Mock()
+            again_login.json.return_value = {'success': True, 'data': {'stok': 'stok-2'}}
+            again_login.headers = {'set-cookie': 'sysauth=cookie-2; path=/'}
+            again_login.text = ''
+            mock_post.side_effect = [again_keys, again_login]
+            client.authorize()
+
+        self.assertEqual(mock_post.call_count, 2)
+        self.assertIn('form=keys', mock_post.call_args_list[0].args[0])
+        self.assertIn('form=login', mock_post.call_args_list[1].args[0])
+        self.assertNotIn('form=auth', mock_post.call_args_list[0].args[0])
+        self.assertEqual(
+            mock_post.call_args_list[1].kwargs['data'],
+            'operation=login&password=encrypted_pwd_hex')
+
+    @patch('tplinkrouterc6u.client.sg.post')
+    def test_request_plain_body_keeps_form_in_path(self, mock_post: Mock) -> None:
+        client = TplinkRouterSG('https://192.168.0.1', 'testpassword')
+        client._logged = True
+        client._stok = 'test_stok'
+        client._sysauth = 'test_sysauth'
+        client._plain_body = True
+        response = Mock()
+        response.json.return_value = {'success': True, 'data': {'hardware_version': '1.0'}}
+        response.text = '{"success":true}'
+        mock_post.return_value = response
+
+        with patch.object(client, '_aes_decrypt') as decrypt, \
+             patch.object(client, '_aes_encrypt') as encrypt:
+            result = client.request(
+                'admin/firmware?form=upgrade&operation=read', 'operation=read')
+            written = client.request(
+                'admin/vpn?form=enable&operation=read', 'operation=write&enable=on')
+
+        decrypt.assert_not_called()
+        encrypt.assert_not_called()
+        self.assertEqual(result, {'hardware_version': '1.0'})
+        self.assertEqual(written, {'hardware_version': '1.0'})
+        read_call, write_call = mock_post.call_args_list
+        self.assertTrue(read_call.args[0].endswith('/admin/firmware?form=upgrade'))
+        self.assertNotIn('operation=', read_call.args[0])
+        self.assertEqual(read_call.kwargs['data'], 'operation=read')
+        self.assertNotIn('sign', read_call.kwargs['data'])
+        self.assertTrue(write_call.args[0].endswith('/admin/vpn?form=enable'))
+        self.assertEqual(write_call.kwargs['data'], 'operation=write&enable=on')
 
     def test_authorize_uses_username(self) -> None:
         """Verify SHA256 hash uses self.username, not hardcoded 'admin'."""
@@ -372,6 +570,30 @@ class TestTplinkRouterSGUnit(TestCase):
         return captured
 
     @patch('tplinkrouterc6u.client.sg.post')
+    def test_reboot_mesh_node_request(self, mock_post: Mock) -> None:
+        """Same request as the web UI: form in the path, operation and MAC in the
+        encrypted body, sent as a form string (not the write-style dict body)."""
+        client = self._logged_in_client()
+        response = Mock()
+        response.json.return_value = {'data': 'encrypted_blob'}
+        mock_post.return_value = response
+        captured = {}
+
+        def fake_encrypt(payload):
+            captured['data'] = payload
+            return 'encrypted_data_b64'
+
+        with patch.object(client, '_aes_encrypt', side_effect=fake_encrypt), \
+             patch.object(client, '_build_request_signature', return_value='mock_sign'), \
+             patch.object(client, '_aes_decrypt', return_value=json.dumps({'success': True, 'data': {}})):
+            client.reboot_mesh_node('5c:e9:31:27:c4:46')
+
+        url = mock_post.call_args[0][0]
+        self.assertTrue(url.endswith('/admin/easymesh_network?form=available_mesh_device_manage'))
+        self.assertEqual(captured['data'], 'operation=reboot&mac=5C-E9-31-27-C4-46')
+        self.assertEqual(mock_post.call_args[1]['data'], 'sign=mock_sign&data=encrypted_data_b64')
+
+    @patch('tplinkrouterc6u.client.sg.post')
     def test_request_read_keeps_params_absent_from_path(self, mock_post: Mock) -> None:
         client = self._logged_in_client()
         sent = self._make_request(mock_post, client,
@@ -518,6 +740,46 @@ class TestTplinkRouterSGSession(TestCase):
         with patch('tplinkrouterc6u.client.sg.post', return_value=response):
             with self.assertRaises(ClientError):
                 client.request('admin/status?form=all', 'operation=read')
+
+
+class TestTPLinkPresenceStale(TestCase):
+    """smart_network / game_accelerator must not revive history-only clients (#260)."""
+
+    def status(self, uptime, primary=False):
+        primary_host = {'macaddr': '02:00:00:00:00:02', 'ipaddr': '192.0.2.2',
+                        'hostname': 'test-phone', 'wire_type': '5G'}
+
+        class Router(TplinkRouterSG):
+            def request(self, path, data, **kwargs):
+                if path.startswith('admin/status?'):
+                    return {'lan_macaddr': '02:00:00:00:00:01',
+                            'access_devices_wireless_host': ([primary_host] if primary else [])}
+                if path.startswith('admin/smart_network?'):
+                    item = {'mac': '02:00:00:00:00:02', 'ip': '192.0.2.2',
+                            'deviceName': 'test-phone', 'deviceTag': '5G'}
+                    if uptime is not None:
+                        item['onlineTime'] = uptime
+                    return [item]
+                if path.startswith('admin/wireless?'):
+                    return []
+                raise ClientException('Unsupported test endpoint')
+        return Router('', '').get_status()
+
+    def test_history_only_zero_uptime_is_not_connected(self) -> None:
+        for uptime in (0, 0.0, '0', '0.0'):
+            with self.subTest(uptime=uptime):
+                self.assertEqual(self.status(uptime).devices, [])
+
+    def test_primary_client_zero_uptime_is_inactive(self) -> None:
+        # Primary-list clients with onlineTime 0 are offline (HA #449 / AX53 via AP).
+        device = self.status(0, primary=True).devices[0]
+        self.assertEqual(device.online_time, 0)
+        self.assertFalse(device.active)
+
+    def test_positive_or_missing_uptime_preserves_smart_only_clients(self) -> None:
+        for uptime in (45, None):
+            with self.subTest(uptime=uptime):
+                self.assertTrue(self.status(uptime).devices[0].active)
 
 
 if __name__ == '__main__':
