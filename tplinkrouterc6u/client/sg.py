@@ -31,7 +31,7 @@ from binascii import hexlify
 from requests import post
 
 from tplinkrouterc6u.client.c6u import TplinkBaseRouter
-from tplinkrouterc6u.common.exception import ClientException, ClientError
+from tplinkrouterc6u.common.exception import ClientException, ClientError, UnsupportedForm
 
 # SG_L1_S2 and CE_RED certifications that trigger enhanced encryption
 SG_CERTIFICATIONS = ['SG CLS L1 STAGE2', 'EU CE RED']
@@ -488,6 +488,8 @@ class TplinkRouterSG(TplinkBaseRouter):
             return resp.get(self._data_block, resp)
         if ignore_errors:
             return resp
+        if isinstance(resp, dict) and resp.get('errorcode') == 'no such callback':
+            raise UnsupportedForm('Response with error: no such callback')
         message = ('TplinkRouterSG - Response with error; Request {} - Response {}'
                    .format(path, response.text[:200] if response.text else ''))
         if self._logger:
@@ -573,6 +575,8 @@ class TplinkRouterSG(TplinkBaseRouter):
             error_code = decrypted.get('errorcode')
             if error_code is None and isinstance(decrypted.get('data'), dict):
                 error_code = decrypted['data'].get('errorcode')
+            if error_code == 'no such callback':
+                raise UnsupportedForm('Response with error: no such callback')
             if error_code == 'timeout':
                 raise ClientError('TplinkRouterSG - Response with error; errorcode timeout')
 

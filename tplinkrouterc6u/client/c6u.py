@@ -34,7 +34,7 @@ from tplinkrouterc6u.common.dataclass import (
     IsolatedDevice,
     RouterPortStatus,
 )
-from tplinkrouterc6u.common.exception import ClientException, ClientError
+from tplinkrouterc6u.common.exception import ClientException, ClientError, UnsupportedForm
 from tplinkrouterc6u.client_abstract import AbstractRouter
 from abc import abstractmethod
 
@@ -90,6 +90,8 @@ class TplinkRequest:
                         self._encryption.aes_decrypt(response.text))
                 except Exception:
                     pass
+        if isinstance(data, dict) and data.get('errorcode') == 'no such callback':
+            raise UnsupportedForm('Response with error: no such callback')
         error = ('TplinkRouter - {} - Response with error; Request {} - Response {}'
                  .format(self.__class__.__name__, path, data)) if not error else error
         if self._logger:
@@ -624,63 +626,31 @@ class TplinkBaseRouter(AbstractRouter, TplinkRequest):
 
         return status
 
-    def get_mesh_nodes(self) -> list[MeshNode]:
-        """Return nodes reported by the main EasyMesh or OneMesh router.
-
-        Returns an empty list on routers that do not run EasyMesh or OneMesh: they answer
-        the form with an error, which latches ``_easymesh`` / ``_onemesh`` off so later
-        ``get_mesh_nodes`` / ``get_mesh_clients`` calls skip the probe.
-        A successful empty EasyMesh list does not fall through to OneMesh.
-        """
-        if not self._easymesh and not self._onemesh:
-            return []
-
+    def _mesh_topology(self, easy, one):
+        # Only an explicit unsupported callback is stable for this session.
         if self._easymesh:
             try:
                 data = self.request(self._url_easymesh_device_list, 'operation=read')
-            except Exception:
+            except UnsupportedForm:
                 self._easymesh = False
             else:
-                return self._parse_easymesh_nodes(data)
-
+                return easy(data)
         if self._onemesh:
             try:
                 data = self.request(self._url_onemesh_topology, 'operation=read')
-            except Exception:
+            except UnsupportedForm:
                 self._onemesh = False
-                return []
-            return self._parse_onemesh_nodes(data) if data else []
-
+            else:
+                return one(data) if data else []
         return []
+
+    def get_mesh_nodes(self) -> list[MeshNode]:
+        """Read EasyMesh or OneMesh nodes. Propagate transient failures."""
+        return self._mesh_topology(self._parse_easymesh_nodes, self._parse_onemesh_nodes)
 
     def get_mesh_clients(self) -> list[MeshApClients]:
-        """Return mesh APs with the clients reported by each.
-
-        EasyMesh uses ``mesh_sclient_detail`` per AP; OneMesh returns nodes and clients
-        in one ``mesh_topology`` payload. Returns an empty list on routers without
-        EasyMesh or OneMesh (same latches as ``get_mesh_nodes``). A successful empty
-        EasyMesh list does not fall through to OneMesh.
-        """
-        if not self._easymesh and not self._onemesh:
-            return []
-
-        if self._easymesh:
-            try:
-                easymesh_device_list = self.request(self._url_easymesh_device_list, 'operation=read')
-            except Exception:
-                self._easymesh = False
-            else:
-                return self._parse_easymesh_clients(easymesh_device_list)
-
-        if self._onemesh:
-            try:
-                data = self.request(self._url_onemesh_topology, 'operation=read')
-            except Exception:
-                self._onemesh = False
-                return []
-            return self._parse_onemesh_clients(data) if data else []
-
-        return []
+        """Read mesh associations without caching transient failures as missing features."""
+        return self._mesh_topology(self._parse_easymesh_clients, self._parse_onemesh_clients)
 
     @staticmethod
     def _mesh_optional_int(value) -> int | None:
@@ -764,7 +734,7 @@ class TplinkBaseRouter(AbstractRouter, TplinkRequest):
                 continue
             try:
                 sclient_detail = self._request_easymesh_sclient_detail(ap_mac)
-            except Exception:
+            except UnsupportedForm:
                 continue
             if not sclient_detail:
                 continue
@@ -898,7 +868,8 @@ class TplinkBaseRouter(AbstractRouter, TplinkRequest):
         ipv4_status._wan_ipv4_snddns = get_ip(data.get('wan_ipv4_snddns', '0.0.0.0'))
         ipv4_status._lan_macaddr = get_mac(data.get('lan_macaddr', '00:00:00:00:00:00'))
         ipv4_status._lan_ipv4_ipaddr = get_ip(data.get('lan_ipv4_ipaddr', '0.0.0.0'))
-        ipv4_status.lan_ipv4_dhcp_enable = self._str2bool(data.get('lan_ipv4_dhcp_enable', ''))
+        if 'lan_ipv4_dhcp_enable' in data:
+            ipv4_status.lan_ipv4_dhcp_enable = self._status_flag(data, 'lan_ipv4_dhcp_enable')
         ipv4_status._lan_ipv4_netmask = get_ip(data.get('lan_ipv4_netmask', '0.0.0.0'))
         ipv4_status.remote = self._str2bool(data.get('remote', '')) if data.get('remote') else None
 
@@ -1158,14 +1129,23 @@ class TplinkBaseRouter(AbstractRouter, TplinkRequest):
             if self._find_mac_row(items, macaddr)[1] is not None:
                 raise ClientException('Router accepted the removal of reservation {} but kept it'.format(macaddr))
 
+    @staticmethod
+    def _status_flag(data, field):
+        value = str(data.get(field)).lower() if isinstance(data, dict) else ''
+        if value in ('yes', 'true', 'on', '1'):
+            return True
+        if value in ('no', 'false', 'off', '0'):
+            return False
+        raise ClientError('Missing or invalid status field: {}'.format(field))
+
     def get_access_control(self) -> AccessControlStatus:
         """Access Control enable flag and blacklist/whitelist mode."""
         enable = self.request(self._url_access_control_enable, 'operation=read')
         mode = self.request(self._url_access_control_mode, 'operation=read')
-        return AccessControlStatus(
-            enable=enable.get('enable') == 'on',
-            mode='whitelist' if mode.get('access_mode') == 'white' else 'blacklist',
-        )
+        modes = {'white': 'whitelist', 'black': 'blacklist'}
+        if not isinstance(mode, dict) or mode.get('access_mode') not in modes:
+            raise ClientError('Missing or invalid access mode')
+        return AccessControlStatus(self._status_flag(enable, 'enable'), modes[mode['access_mode']])
 
     def set_access_control(self, enable: bool | None = None, mode: str | None = None) -> None:
         """Set Access Control enable and/or mode without touching the blacklist.
@@ -1264,8 +1244,8 @@ class TplinkBaseRouter(AbstractRouter, TplinkRequest):
         and reloaded afterwards; ClientException is raised if the row is still there.
 
         The list is loaded then removed in two requests; if the blacklist changes
-        between them, the wrong row could be targeted. The post-remove reload
-        catches a failed removal, but not a mis-targeted one.
+        between them, the wrong row could be targeted. Check all surviving
+        MACs and names and surface any unexpected change without replaying it.
         """
         mac = self._parse_access_control_mac(mac)
         rows, _ = self._load_access_control_black_list()
@@ -1273,6 +1253,10 @@ class TplinkBaseRouter(AbstractRouter, TplinkRequest):
         if row is None:
             return
 
+        def entries(items):
+            return sorted((self._parse_access_control_mac(item['mac']), item.get('name') or '') for item in items)
+
+        expected = entries(rows[:index] + rows[index + 1:])
         self.request(self._url_access_control_black_list, urlencode({
             'operation': 'remove',
             'key': row['mac'],
@@ -1282,6 +1266,8 @@ class TplinkBaseRouter(AbstractRouter, TplinkRequest):
         rows, _ = self._load_access_control_black_list()
         if self._find_mac_row(rows, mac)[1] is not None:
             raise ClientException('Router accepted unblocking {} but kept it'.format(mac))
+        if entries(rows) != expected:
+            raise ClientException('Unexpected blacklist change during removal; inspect remaining entries')
 
     def _request_form(self, path: str, operation: str, params: dict | None = None):
         """Request a form whose answer may come with or without the success envelope.
@@ -1629,7 +1615,7 @@ class TplinkBaseRouter(AbstractRouter, TplinkRequest):
         device_data = self.request(self._url_vpn_client_user_list, 'operation=load')
 
         servers = []
-        for item in server_data:
+        for item in self._as_list(server_data, 'list', 'VPN profiles'):
             try:
                 protocol = VpnClientServerProtocol(item.get('type', ''))
             except ValueError:
@@ -1638,20 +1624,20 @@ class TplinkBaseRouter(AbstractRouter, TplinkRequest):
                 id=item.get('key', ''),
                 name=item.get('des', ''),
                 protocol=protocol,
-                active=item.get('enable') == 'on',
+                active=self._status_flag(item, 'enable'),
                 status=item.get('status'),
             ))
 
         devices = []
-        for item in (device_data or []):
+        for item in self._as_list(device_data, 'list', 'VPN devices'):
             devices.append(VpnClientDevice(
-                _macaddr=get_mac(item.get('mac', '00:00:00:00:00:00')),
+                _macaddr=EUI48(item['mac']),
                 name=item.get('name', ''),
-                enabled=item.get('access') == 'on',
+                enabled=self._status_flag(item, 'access'),
             ))
 
         return VpnClientStatus(
-            enabled=enable_data.get('enable') == 'on',
+            enabled=self._status_flag(enable_data, 'enable'),
             servers=servers,
             devices=devices,
         )
